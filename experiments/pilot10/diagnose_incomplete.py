@@ -3,6 +3,9 @@
 
     ./diagnose_incomplete.py --runs-dir $B/runs_cv/full1-qt-rdm2
     ./diagnose_incomplete.py --runs-dir ... --list     one line per config, not a summary
+    ./diagnose_incomplete.py --runs-dir ... --indices unknown,error
+                                         the task-list indices of those buckets only, as
+                                         LO-HI ranges, for submit_array.sh LO HI
 
 status.py says WHICH configs are partial or failed. This says WHY, from the array logs
 submit_array.sh writes (array_logs/<job>.<jobid>.<index>.out/.err) -- which
@@ -39,6 +42,28 @@ import status  # noqa: E402  (one definition of done/partial/failed)
 TASK_LINE = re.compile(r"^task \d+ \(array index \d+ \+ offset \d+\): (\S+)\s+\[wall ([^\]]*)\]")
 LOG_NAME = re.compile(r"\.(\d+)\.(\d+)\.out$")
 EXCEPTION = re.compile(r"^([A-Za-z_][\w.]*(?:Error|Exception|Interrupt))\b:?\s*(.*)$")
+
+
+def task_ranges(tasks_tsv, configs):
+    """``['LO-HI', ...]``: the line numbers of ``configs`` in a frozen task list, merged.
+
+    submit_array.sh's task list has no header, so a config's line number IS its task index,
+    the one ``submit_array.sh LO HI`` takes; consecutive indices collapse into one range.
+    """
+    wanted = set(configs)
+    lines = []
+    with open(tasks_tsv) as fh:
+        for n, line in enumerate(fh, start=1):
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) > 1 and fields[1] in wanted:
+                lines.append(n)
+    ranges = []
+    for n in lines:
+        if ranges and n == ranges[-1][1] + 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    return [f"{lo}-{hi}" for lo, hi in ranges]
 
 
 def latest_logs(log_dir):
@@ -144,6 +169,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--runs-dir", required=True)
     ap.add_argument("--list", action="store_true", help="one line per unfinished config")
+    ap.add_argument("--indices", metavar="BUCKETS",
+                    help="print only the task indices (LO-HI ranges, one per line) of the "
+                         "configs in these comma-separated buckets, e.g. unknown,error")
     args = ap.parse_args()
 
     runs_dir = os.path.abspath(args.runs_dir)
@@ -153,8 +181,9 @@ def main():
     for c in cfgs:
         c["state"] = status.classify(c, {})
     todo = [c for c in cfgs if c["state"] in ("partial", "failed", "todo")]
-    print(f"{runs_dir}: {len(cfgs)} configs, {len(todo)} not done "
-          f"({dict(Counter(c['state'] for c in todo))})")
+    if not args.indices:
+        print(f"{runs_dir}: {len(cfgs)} configs, {len(todo)} not done "
+              f"({dict(Counter(c['state'] for c in todo))})")
     if not todo:
         return
 
@@ -163,6 +192,19 @@ def main():
     for c in todo:
         bucket, detail = classify(c, logs.get(c["config"]))
         buckets[bucket].append((c, detail))
+
+    if args.indices:
+        chosen = [b.strip() for b in args.indices.split(",") if b.strip()]
+        unknown = sorted(set(chosen) - {"wall", "memory", "error", "head", "no-log", "unknown"})
+        if unknown:
+            sys.exit(f"--indices: unknown bucket(s) {unknown}")
+        names = [c["config"] for b in chosen for c, _ in buckets.get(b, [])]
+        tasks = os.path.join(runs_dir, "tasks.tsv")
+        if not os.path.exists(tasks):
+            sys.exit(f"no {tasks}: this run was not submitted with submit_array.sh")
+        for r in task_ranges(tasks, names):
+            print(r)
+        return
 
     order = ("wall", "memory", "error", "head", "no-log", "unknown")
     for bucket in order:
