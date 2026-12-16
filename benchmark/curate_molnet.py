@@ -138,8 +138,21 @@ LEAKING_COLUMNS = {"bace": ("pIC50",)}
 #: (bounded) form of exactly the same quantity, which is kept -- so dropping this loses
 #: no information, it removes an unusable parameterisation of information that is
 #: retained. Recorded in meta.yaml under ``dropped_pathological_columns``.
+#:
+#: ``Kappa3`` is undefined, not merely extreme. Kier's kappa-3 divides by the number of
+#: 3-BOND PATHS, which is zero for any compact molecule whose longest path is shorter than
+#: three bonds -- tert-butylamine, tetramethylammonium, methanesulfonic acid. RDKit returns
+#: a huge finite number rather than NaN, so the non-finite filter does not catch it: on
+#: Tox21 that is 135 of 7,823 molecules (1.7%), 31 of them above 100, topping out at 17,602
+#: against a 99th percentile of 22.2. These are ordinary, connected, correctly parsed
+#: compounds, so no amount of data cleaning removes them -- unlike the disconnected-salt
+#: degeneracy, which --on-disconnected does fix. Kappa1, Kappa2 and the other shape indices
+#: are retained; they share the failure mode in principle but are defined wherever a
+#: molecule has at least one or two bonds, which every parsed molecule does.
 PATHOLOGICAL_DESCRIPTORS = {
     "Ipc": "unbounded product, ~1e20 on medium molecules; AvgIpc is its bounded twin",
+    "Kappa3": "divides by the 3-bond path count, which is 0 for compact molecules "
+              "(1.7% of Tox21); RDKit returns a huge number, not NaN",
 }
 
 FEATURIZERS = ("ecfp", "count", "desc")
@@ -148,6 +161,31 @@ FEATURIZERS = ("ecfp", "count", "desc")
 #: so the fingerprint width is visible in the id: a 1024-bit and a 2048-bit ECFP corpus
 #: must not share one directory name.
 DUPLICATE_POLICIES = ("drop-conflicts", "fail")
+
+#: What to do with a record whose SMILES holds several disconnected fragments -- a salt,
+#: a hydrate or a mixture (``[C-]#N.[Cu+]``, ``O.O.O...[Mg+2]``).
+#:
+#: ``largest-fragment`` (the default) keeps the largest fragment by heavy-atom count, the
+#: standard QSAR desalting step. It is a NO-OP for every connected molecule, so it touches
+#: only the 0-13% of records that are disconnected (BACE 0%, ClinTox 0.9%, Tox21 3.1%,
+#: BBBP 5.1%, SIDER 12.8%), and it is applied BEFORE canonicalisation so that a drug and
+#: its hydrochloride collapse to one molecule in the duplicate check -- which is what they
+#: are, for property prediction.
+#:
+#: Why it is the default rather than an opt-in: RDKit's Kier shape indices divide by the
+#: count of 2-bond paths, which is ZERO across disconnected fragments whose atom count
+#: still exceeds two. Tox21's ``[C-]#N.[Cu+]`` -- three atoms -- therefore scores
+#: Phi 90,564 against a corpus 99th percentile of 22.8, and Kappa2 22,783. That is not an
+#: extreme shape, it is an undefined one, and a single such row makes Phi, Kappa2 and
+#: Kappa3 useless for the other 1,999 molecules in the dataset once standard scaling has
+#: divided by its standard deviation. Desalting returns Phi 0.4 for that record, and
+#: changes nothing for CCO, benzene or CO2.
+#:
+#: ``keep`` reproduces MoleculeNet's records exactly, degeneracies included; ``drop``
+#: removes disconnected records entirely, which costs SIDER 12.8% of its molecules and is
+#: the bluntest of the three -- BBBP is 5.1% disconnected with no degeneracy at all, so
+#: dropping is not the targeted fix it looks like. The choice is recorded in meta.yaml.
+DISCONNECTED_POLICIES = ("largest-fragment", "keep", "drop")
 
 
 def sha256_of(path: Path) -> str:
@@ -315,8 +353,10 @@ def read_raw(path: Path, label: str | None) -> tuple[pd.Series, pd.Series, str, 
 
 
 def parse_molecules(smiles: pd.Series, labels: pd.Series,
-                    on_duplicate: str = "drop-conflicts") -> tuple[list, pd.Series, dict]:
-    """Parse, canonicalise and de-duplicate one task's molecules.
+                    on_duplicate: str = "drop-conflicts",
+                    on_disconnected: str = "largest-fragment",
+                    ) -> tuple[list, pd.Series, dict]:
+    """Parse, desalt, canonicalise and de-duplicate one task's molecules.
 
     Args:
         smiles: Raw SMILES strings.
@@ -324,6 +364,8 @@ def parse_molecules(smiles: pd.Series, labels: pd.Series,
         on_duplicate: ``drop-conflicts`` keeps one row per canonical SMILES and drops a
             molecule whose duplicate rows disagree on the label; ``fail`` refuses any
             duplicate.
+        on_disconnected: One of DISCONNECTED_POLICIES; see that constant for why
+            ``largest-fragment`` is the default.
 
     Returns:
         (RDKit mols in kept order, their labels as 0/1 ints, a report dict).
@@ -345,14 +387,28 @@ def parse_molecules(smiles: pd.Series, labels: pd.Series,
     missing_smiles = rows_in - missing_label - len(frame)
 
     mols, canonical, keep = [], [], []
+    disconnected = desalted = dropped_disconnected = 0
     for position, smi in enumerate(frame["smiles"].astype(str)):
         mol = Chem.MolFromSmiles(smi)
         if mol is None:
             continue
+        # Desalting happens HERE -- before canonicalisation, so a drug and its
+        # hydrochloride reduce to the same canonical SMILES and the duplicate check
+        # below collapses them; and before featurisation, so every encoding of this task
+        # sees the same molecules (which is what the single-cluster argument assumes).
+        fragments = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=False)
+        if len(fragments) > 1:
+            disconnected += 1
+            if on_disconnected == "drop":
+                dropped_disconnected += 1
+                continue
+            if on_disconnected == "largest-fragment":
+                mol = max(fragments, key=lambda f: (f.GetNumHeavyAtoms(), f.GetNumAtoms()))
+                desalted += 1
         mols.append(mol)
         canonical.append(Chem.MolToSmiles(mol))
         keep.append(position)
-    unparseable = len(frame) - len(keep)
+    unparseable = len(frame) - len(keep) - dropped_disconnected
     if not keep:
         raise ValueError("no molecule parses")
 
@@ -394,6 +450,10 @@ def parse_molecules(smiles: pd.Series, labels: pd.Series,
         "molecules_with_conflicting_labels": len(conflicted),
         "label_mapping": {str(classes[0]): 0, str(classes[1]): 1},
         "duplicate_policy": on_duplicate,
+        "disconnected_policy": on_disconnected,
+        "rows_disconnected": int(disconnected),
+        "rows_desalted": int(desalted),
+        "rows_dropped_disconnected": int(dropped_disconnected),
     }
     kept = [mols[position] for position in frame["_mol_position"]]
     return kept, frame["label"].reset_index(drop=True), report
@@ -544,7 +604,8 @@ def curate_one(path: Path, task: str, featurizer: str, args) -> tuple[pd.DataFra
     dataset_id = f"molnet__{task}_{suffix}"
 
     smiles, labels, smiles_col, label_col = read_raw(path, args.label)
-    mols, y, parse_report = parse_molecules(smiles, labels, args.on_duplicate_smiles)
+    mols, y, parse_report = parse_molecules(smiles, labels, args.on_duplicate_smiles,
+                                            args.on_disconnected)
 
     X = featurize(mols, featurizer, args.fp_bits, args.fp_radius)
     p_featurized = int(X.shape[1])
@@ -690,6 +751,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="what to do when rows share a canonical SMILES: "
                              "'drop-conflicts' (default) keeps one row per molecule and "
                              "drops those whose rows disagree on the label; 'fail' refuses")
+    parser.add_argument("--on-disconnected", choices=DISCONNECTED_POLICIES,
+                        default="largest-fragment",
+                        help="records whose SMILES holds several fragments (salts, "
+                             "hydrates, mixtures): 'largest-fragment' (default) keeps the "
+                             "largest by heavy-atom count -- standard QSAR desalting, a "
+                             "no-op for connected molecules, and what keeps RDKit's Kier "
+                             "shape indices finite (Tox21's [C-]#N.[Cu+] scores Phi 90,564 "
+                             "against a p99 of 22.8 without it); 'keep' reproduces "
+                             "MoleculeNet exactly, degeneracies included; 'drop' removes "
+                             "them, which costs SIDER 12.8%% of its molecules")
     parser.add_argument("--scaffold", action="store_true", default=True,
                         help="write scaffolds.csv beside each dataset (default on)")
     parser.add_argument("--no-scaffold", dest="scaffold", action="store_false",
@@ -830,6 +901,12 @@ def main(argv: list[str] | None = None) -> int:
         conflicting = int(curated_now.molecules_with_conflicting_labels.sum())
         print(f"  dropped rows    : {dropped} unparseable SMILES, {collapsed} duplicate "
               f"row(s) collapsed, {conflicting} molecule(s) with conflicting labels")
+        if "rows_disconnected" in curated_now.columns:
+            per_dataset = len(featurizers) or 1
+            print(f"  disconnected    : {int(curated_now.rows_disconnected.sum()) // per_dataset}"
+                  f" record(s), policy {args.on_disconnected}"
+                  f" ({int(curated_now.rows_desalted.sum()) // per_dataset} desalted,"
+                  f" {int(curated_now.rows_dropped_disconnected.sum()) // per_dataset} dropped)")
         if bool(curated_now.subsampled.any()):
             subbed = curated_now[curated_now.subsampled]
             print(f"  subsampled      : {len(subbed)} task(s) at seed {args.seed} "

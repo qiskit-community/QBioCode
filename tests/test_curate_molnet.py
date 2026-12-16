@@ -258,6 +258,66 @@ def test_descriptor_columns_that_are_not_finite_are_dropped_whole(tmp_path):
     assert isinstance(meta["dropped_non_finite_columns"], list)
 
 
+# 5b. Disconnected records (salts, hydrates, mixtures) --------------------------------
+
+def test_desalting_keeps_the_largest_fragment_and_is_a_noop_otherwise(tmp_path):
+    # [C-]#N.[Cu+] scores Phi 90,564 as written (Kier's kappa divides by a 2-bond path
+    # count that is zero across fragments) and 0.4 as its largest fragment. Connected
+    # molecules must come through untouched.
+    smiles = list(SMILES) + ["[C-]#N.[Cu+]", "O.O.O.[Mg+2]"]
+    labels = [i % 2 for i in range(len(SMILES))] + [0, 1]
+    _, directory, meta = _curate(tmp_path, "--featurizer", "desc",
+                                 smiles=smiles, labels=labels)
+    assert meta["disconnected_policy"] == "largest-fragment"
+    assert meta["rows_disconnected"] == 2
+    assert meta["rows_desalted"] == 2
+    assert meta["rows_dropped_disconnected"] == 0
+    # Both records are kept -- desalting edits a molecule, it does not remove a row.
+    assert meta["n"] == len(SMILES) + 2
+    frame = pd.read_csv(directory / f"{meta['dataset_id']}.csv")
+    assert np.isfinite(frame.iloc[:, :-1].to_numpy()).all()
+
+
+def test_desalting_is_the_default_and_tames_the_kier_indices(tmp_path):
+    smiles = list(SMILES) + ["[C-]#N.[Cu+]"]
+    labels = [i % 2 for i in range(len(SMILES))] + [0]
+
+    desalted = tmp_path / "desalted"
+    _, written, meta = _curate(desalted, "--featurizer", "desc",
+                               smiles=smiles, labels=labels)
+    kept = tmp_path / "kept"
+    _, written_kept, meta_kept = _curate(kept, "--featurizer", "desc",
+                                        "--on-disconnected", "keep",
+                                        smiles=smiles, labels=labels)
+    assert meta_kept["disconnected_policy"] == "keep"
+    # The whole point: the default must be the sane one, not the faithful-to-upstream one.
+    assert meta["max_abs_feature"] < meta_kept["max_abs_feature"]
+
+
+def test_drop_policy_removes_disconnected_records(tmp_path):
+    smiles = list(SMILES) + ["[C-]#N.[Cu+]", "O.O.O.[Mg+2]"]
+    labels = [i % 2 for i in range(len(SMILES))] + [0, 1]
+    _, _, meta = _curate(tmp_path, "--on-disconnected", "drop",
+                         smiles=smiles, labels=labels)
+    assert meta["rows_dropped_disconnected"] == 2
+    assert meta["rows_desalted"] == 0
+    assert meta["n"] == len(SMILES)
+    # A dropped salt is not an unparseable SMILES; the two counts must not be conflated.
+    assert meta["rows_unparseable_smiles"] == 0
+
+
+def test_desalting_lets_a_salt_and_its_parent_collapse_as_duplicates(tmp_path):
+    # Desalting runs BEFORE canonicalisation, so a drug and its hydrochloride become one
+    # molecule -- which is what they are for property prediction. Left as written they
+    # would be two rows that could straddle a fold boundary.
+    smiles = list(SMILES) + ["CCO.Cl"]
+    labels = [i % 2 for i in range(len(SMILES))] + [SMILES.index("CCO") % 2]
+    _, _, meta = _curate(tmp_path, smiles=smiles, labels=labels)
+    assert meta["rows_desalted"] == 1
+    assert meta["duplicate_rows_collapsed"] == 1
+    assert meta["n"] == len(SMILES)
+
+
 def test_the_unbounded_Ipc_descriptor_is_dropped_but_AvgIpc_is_kept(tmp_path):
     # Ipc is a product over the characteristic polynomial and reaches 1.59e20 on BACE,
     # against 3.6e3 for the next-largest descriptor. One such column dominates the
@@ -266,8 +326,20 @@ def test_the_unbounded_Ipc_descriptor_is_dropped_but_AvgIpc_is_kept(tmp_path):
     _, directory, meta = _curate(tmp_path, "--featurizer", "desc")
     frame = pd.read_csv(directory / f"{meta['dataset_id']}.csv")
     assert "Ipc" not in frame.columns
-    assert meta["dropped_pathological_columns"] == ["Ipc"]
+    assert "Ipc" in meta["dropped_pathological_columns"]
     assert "AvgIpc" in frame.columns, "the bounded twin must be kept, not dropped with it"
+
+
+def test_Kappa3_is_dropped_but_the_other_shape_indices_are_kept(tmp_path):
+    # Kappa3 divides by the 3-bond path count, which is 0 for compact molecules
+    # (tert-butylamine, tetramethylammonium): 1.7% of Tox21, returned as a huge number
+    # rather than NaN, so the non-finite filter cannot catch it.
+    _, directory, meta = _curate(tmp_path, "--featurizer", "desc")
+    frame = pd.read_csv(directory / f"{meta['dataset_id']}.csv")
+    assert "Kappa3" not in frame.columns
+    assert "Kappa3" in meta["dropped_pathological_columns"]
+    for retained in ("Kappa1", "Kappa2"):
+        assert retained in frame.columns, f"{retained} is defined for parsed molecules"
 
 
 def test_feature_magnitudes_are_recorded_and_sane(tmp_path):

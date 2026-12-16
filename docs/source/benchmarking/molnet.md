@@ -113,14 +113,40 @@ Each of these is reported per task and recorded in `meta.yaml`, never silent:
   are never set, and a constant column spends a PCA component or a qubit on nothing. A
   non-finite **column** is dropped whole rather than the rows that hit it, so the molecule
   set does not depend on which descriptors were requested.
-- **`Ipc` is dropped from the descriptor block, `AvgIpc` kept.** `Ipc` is a product over
-  the characteristic polynomial's coefficients, so it grows exponentially with molecule
-  size: on BACE it reaches **1.59e20** while the next-largest descriptor reaches 3.6e3.
+- **Disconnected records are desalted** (`--on-disconnected`, default
+  `largest-fragment`). A salt, hydrate or mixture — `[C-]#N.[Cu+]`,
+  `O.O.O.O.O.O.…[Mg+2]` — keeps its largest fragment by heavy-atom count. This is
+  standard QSAR desalting and a **no-op for every connected molecule**, so it touches only
+  the disconnected share (BACE 0%, ClinTox 0.9%, Tox21 3.1%, BBBP 5.1%, SIDER 12.8%).
+  It runs *before* canonicalisation, so a drug and its hydrochloride collapse to one
+  molecule in the duplicate check — which is what they are for property prediction, and
+  which removes another way for near-identical rows to straddle a fold.
+
+  It is the default because Kier's shape indices divide by a path count that is **zero
+  across disconnected fragments**: Tox21's three-atom `[C-]#N.[Cu+]` scores Φ 90,564 and
+  κ₂ 22,783 against a corpus 99th percentile of 22.8, and 0.4 once desalted. `keep`
+  reproduces MoleculeNet byte-for-byte including those degeneracies; `drop` removes such
+  records entirely, which costs SIDER 12.8% of its molecules to fix a problem BBBP does
+  not have.
+- **`Ipc` and `Kappa3` are dropped from the descriptor block; `AvgIpc`, `Kappa1` and
+  `Kappa2` are kept.** `Ipc` is a product over the characteristic polynomial's
+  coefficients, so it grows exponentially with molecule size: on BACE it reaches
+  **1.59e20** while the next-largest descriptor reaches 3.6e3.
   A single column at that scale dominates the covariance matrix PCA diagonalises and the
   distances UMAP builds, and `scaling: standard` does not rescue it — the standard
   deviation is set by the same outliers, so the column collapses to ~0 for almost every
   molecule. `AvgIpc` is the per-atom form of the same quantity and is retained, so this
   removes an unusable parameterisation rather than any information.
+
+  `Kappa3` is **undefined, not merely extreme**: it divides by the count of 3-bond paths,
+  which is zero for any compact molecule whose longest path is under three bonds —
+  tert-butylamine, tetramethylammonium, methanesulfonic acid. RDKit returns a huge finite
+  number rather than NaN, so the non-finite filter cannot catch it. On Tox21 that is
+  **135 of 7,823 molecules (1.7%)**, topping out at 17,602 against a p99 of 22.2. These
+  are ordinary correctly-parsed compounds, so unlike the salt degeneracy no amount of data
+  cleaning removes them — the descriptor simply has no value for them. `Kappa1` and
+  `Kappa2` are retained: they share the failure mode in principle but are defined wherever
+  a molecule has one or two bonds, which every parsed molecule does.
 
 - **Heavy-tailed columns are reported, never altered.** A column whose maximum exceeds
   its own 99th percentile by 100× is listed in `heavy_tailed_columns` and printed at
