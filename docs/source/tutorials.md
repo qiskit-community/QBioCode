@@ -19,6 +19,20 @@ Learn how to generate synthetic datasets for testing and benchmarking quantum ma
 
 <a href="tutorials/Artificial_data_generation/example_data_generation.html">📓 <strong>View Tutorial Notebook</strong></a>
 
+#### Downloading Real Corpora - PMLB, libsvm and MoleculeNet
+
+Three notebooks fetch third-party benchmark data and put it in the shape QProfiler reads. They **download and verify only** — the curation that turns a download into a benchmark dataset is a script, so that the featurisation, the de-duplication policy and every seed end up recorded in a `meta.yaml` a result can be traced to.
+
+<a href="tutorials/Artificial_data_generation/download_pmlb_for_qprofiler.html">📓 <strong>PMLB</strong></a> ·
+<a href="tutorials/Artificial_data_generation/download_libsvm_for_qprofiler.html">📓 <strong>libsvm</strong></a> ·
+<a href="tutorials/Artificial_data_generation/download_moleculenet_for_qprofiler.html">📓 <strong>MoleculeNet (RDKit)</strong></a>
+
+**What You'll Learn:**
+- Filter a dataset catalogue to the benchmark's criteria (binary, 50–2,000 samples, no deprecated entries)
+- Record the sha256 of every download, the only pin on sources that are not versioned upstream
+- Find the usable binary endpoints of a multi-task molecular table, and read its missing-value counts
+- Hand off to `benchmark/curate_molnet.py`, and from there to {ref}`the benchmark pipeline <bench-molnet>`
+
 ---
 
 ### 2. QProfiler - Automated ML Model Benchmarking
@@ -366,6 +380,9 @@ Generate all five families of simulated quantum classification data -- ground-st
 :maxdepth: 1
 
 Artificial Data Generation <tutorials/Artificial_data_generation/example_data_generation>
+Download MoleculeNet (RDKit) <tutorials/Artificial_data_generation/download_moleculenet_for_qprofiler>
+Download PMLB <tutorials/Artificial_data_generation/download_pmlb_for_qprofiler>
+Download libsvm <tutorials/Artificial_data_generation/download_libsvm_for_qprofiler>
 Single-Cell Preprocessing & QC <tutorials/Preprocessing/sc-qc>
 QProfiler <tutorials/QProfiler/example_qprofiler>
 QProfiler on Single-Cell Data <tutorials/QProfiler/sc_binary_qprofiler>

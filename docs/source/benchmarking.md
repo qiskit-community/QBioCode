@@ -110,6 +110,7 @@ $BENCH/
 Prepare the data <benchmarking/prepare>
 Configure and run <benchmarking/run>
 Collect and analyze <benchmarking/analyze>
+Adding MoleculeNet datasets <benchmarking/molnet>
 Dataset complexity metrics <dataset_metrics>
 Simulated quantum datasets <quantum_datasets>
 ```

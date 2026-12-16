@@ -658,7 +658,12 @@ GENERATED_SOURCES = ("shapes", "quantum")
 #: ``tcgameth`` (DNA methylation, ``curate_tcga.py --assay methylation``) is a corpus of
 #: its own -- one platform, one label definition -- so one cluster of its own, by the
 #: same argument, separate from the RNA corpus's.
-SINGLE_CLUSTER_SOURCES = ("tcga", "tcgameth")
+#: ``molnet`` (MoleculeNet, ``benchmark/curate_molnet.py``) is the same argument a third
+#: time: one featurisation pipeline over one molecule universe, and two encodings of one
+#: task (``_ecfp1024`` and ``_desc``) are the same molecules twice. Counting its tasks as
+#: independent would inflate the evidence most of all, since they are the corpus's
+#: largest single block. It must agree with holdout.SINGLE_CLUSTER_FAMILY_PREFIXES.
+SINGLE_CLUSTER_SOURCES = ("tcga", "tcgameth", "molnet")
 #: Sources whose cluster is ANOTHER source's. Empty: a source listed here would be
 #: pooled with that one. Kept so a joint RNA + methylation analysis can opt in, e.g.
 #: ``{"tcgameth": "tcga"}``, if it treats the overlapping patients as one sample.

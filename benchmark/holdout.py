@@ -37,8 +37,11 @@ GENERATOR_VERSION = "holdout/1.0"
 #: TCGA cohorts, which share an assay, a pipeline, a gene universe and a label definition
 #: -- see meta_regression.SINGLE_CLUSTER_SOURCES for why that makes them one unit of
 #: independence rather than 19, and why the opposite choice is defensible but
-#: anti-conservative.
-SINGLE_CLUSTER_FAMILY_PREFIXES = ("shape_", "quantum_", "tcga_")
+#: anti-conservative. ``molnet`` is the same argument again: curate_molnet.py's tasks
+#: share a featurisation and a curation pipeline, and two encodings of one task (ecfp and
+#: desc) are the same molecules twice -- holding one back while its twin trains would
+#: leak outright.
+SINGLE_CLUSTER_FAMILY_PREFIXES = ("shape_", "quantum_", "tcga_", "molnet")
 #: Deprecated alias, kept so an external caller importing it still works.
 SYNTHETIC_FAMILY_PREFIXES = SINGLE_CLUSTER_FAMILY_PREFIXES
 
