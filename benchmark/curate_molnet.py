@@ -874,7 +874,9 @@ def main(argv: list[str] | None = None) -> int:
                                "dropped_constant_columns", "distinct_scaffolds",
                                "largest_scaffold_share", "duplicate_rows_collapsed",
                                "molecules_with_conflicting_labels",
-                               "rows_unparseable_smiles", "subsampled",
+                               "rows_unparseable_smiles", "rows_disconnected",
+                               "rows_desalted", "rows_dropped_disconnected",
+                               "disconnected_policy", "subsampled",
                                "n_before_subsample", "max_abs_feature",
                                "sha256") if c in curated_now.columns]
         curated_now = curated_now[columns]
