@@ -396,7 +396,16 @@ def parse_molecules(smiles: pd.Series, labels: pd.Series,
         # hydrochloride reduce to the same canonical SMILES and the duplicate check
         # below collapses them; and before featurisation, so every encoding of this task
         # sees the same molecules (which is what the single-cluster argument assumes).
-        fragments = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=False)
+        # sanitizeFrags must stay TRUE. A fragment returned unsanitised carries no
+        # initialised RingInfo, and the Morgan generator queries it, so the ecfp
+        # featuriser dies with "RingInfo not initialized" on the first ring-containing
+        # salt -- while desc, which does not query it, succeeds. That asymmetry made the
+        # bug look dataset-specific: BACE has no disconnected records at all, so its ecfp
+        # pass was fine while every other task's failed.
+        try:
+            fragments = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=True)
+        except Exception:  # noqa: BLE001 - a fragment that will not sanitise on its own
+            fragments = (mol,)
         if len(fragments) > 1:
             disconnected += 1
             if on_disconnected == "drop":

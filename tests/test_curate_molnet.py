@@ -260,6 +260,31 @@ def test_descriptor_columns_that_are_not_finite_are_dropped_whole(tmp_path):
 
 # 5b. Disconnected records (salts, hydrates, mixtures) --------------------------------
 
+@pytest.mark.parametrize("featurizer", ["ecfp", "count", "desc"])
+def test_desalting_a_ring_containing_salt_works_in_every_featurizer(tmp_path, featurizer):
+    # Regression: desalting once used GetMolFrags(sanitizeFrags=False), whose fragments
+    # carry no initialised RingInfo. The Morgan generator queries it and the descriptor
+    # block does not, so ecfp/count died with "RingInfo not initialized" on the first
+    # RING-CONTAINING salt while desc sailed through. Acyclic salts (CCO.Cl, [C-]#N.[Cu+])
+    # do not reproduce it -- Morgan only asks about rings when there are rings -- so the
+    # fixture has to carry a ring, and every featuriser has to be exercised.
+    smiles = list(SMILES) + [
+        "c1ccccc1C(=O)[O-].[Na+]",          # sodium benzoate
+        "C1CCNCC1.Cl",                      # piperidine hydrochloride
+        "c1ccc2ccccc2c1.O.O",               # naphthalene dihydrate
+    ]
+    labels = [i % 2 for i in range(len(SMILES))] + [0, 1, 0]
+    _, directory, meta = _curate(tmp_path, "--featurizer", featurizer, "--fp-bits", "256",
+                                 smiles=smiles, labels=labels)
+    assert meta["rows_desalted"] == 3
+    frame = pd.read_csv(directory / f"{meta['dataset_id']}.csv")
+    assert len(frame) == meta["n"]
+    assert np.isfinite(frame.iloc[:, :-1].to_numpy()).all()
+    # The ring survived desalting: a benzene ring sets Morgan bits, and a fingerprint of
+    # all zeros would mean the fragment came back stripped or unsanitised.
+    assert frame.iloc[:, :-1].to_numpy().any()
+
+
 def test_desalting_keeps_the_largest_fragment_and_is_a_noop_otherwise(tmp_path):
     # [C-]#N.[Cu+] scores Phi 90,564 as written (Kier's kappa divides by a 2-bond path
     # count that is zero across fragments) and 0.4 as its largest fragment. Connected
