@@ -134,9 +134,13 @@ def make_shape(name: str, n: int, d: int, k: int, seed: int, noise: float):
     return frame, y, F, latent, {"noise": noise}
 
 
-def make_quantum(name: str, n: int, d: int, k: int, seed: int, bandwidth: float = 1.0):
+def make_quantum(name: str, n: int, d: int, k: int, seed: int, bandwidth: float = 1.0,
+                 h2: float = 1.0, prevalence: float = 0.5):
     """(features frame, labels, F, latent, params) of one quantum dataset."""
     fam = sq.QUANTUM[name]
+    if fam.native is not None and (h2, prevalence) != (1.0, 0.5):
+        raise ValueError(f"{name}: liability labels need a qbiocode family; "
+                         f"{name} balances its own median label")
     if fam.native is not None:
         rng = np.random.default_rng([seed, zlib.crc32(name.encode()), d, k])
         X, F, latent = fam.native(n, d, k, rng, structure_rng(name, d, k))
@@ -145,7 +149,7 @@ def make_quantum(name: str, n: int, d: int, k: int, seed: int, bandwidth: float 
     frame, F, meta = sq._qbiocode_family(
         name, n, d, k, seed,
         concept_seed=concept_seed_for(name, d, k) if fam.fixed_concept else None,
-        bandwidth=bandwidth if fam.uses_bandwidth else 1.0)
+        bandwidth=bandwidth if fam.uses_bandwidth else 1.0, h2=h2, prevalence=prevalence)
     y = frame.pop("label").to_numpy().astype(int)
     # The qbiocode generators write rows in generation order; shuffle once, like curate.py.
     order = np.random.default_rng([seed, zlib.crc32(name.encode()), d, k]).permutation(len(y))
@@ -167,10 +171,13 @@ def _plain(value):
 
 
 def dataset_id(source: str, family: str, k: int | None, d: int, n: int, seed: int,
-               bandwidth: float = 1.0) -> str:
+               bandwidth: float = 1.0, h2: float = 1.0, prevalence: float = 0.5) -> str:
     kpart = f"_k{k}" if k is not None else ""
     bwpart = f"_bw{bandwidth:g}" if bandwidth != 1.0 else ""
-    return f"{source}__{family}{kpart}_d{d}{bwpart}_n{n}_s{seed}"
+    # The liability-label suffix of qbiocode.data_generation (empty at the default), so a
+    # noisy dataset's id is its clean twin's id plus the rung.
+    lab = (f"_h2-{h2:g}" if h2 != 1.0 else "") + (f"_pi-{prevalence:g}" if prevalence != 0.5 else "")
+    return f"{source}__{family}{kpart}_d{d}{bwpart}_n{n}_s{seed}{lab}"
 
 
 def write_dataset(out_root: Path, ds_id: str, frame: pd.DataFrame, y: np.ndarray, F: np.ndarray,
@@ -213,6 +220,11 @@ def write_dataset(out_root: Path, ds_id: str, frame: pd.DataFrame, y: np.ndarray
                   "rows balanced to n // 2 per class and shuffled once"],
         "sha256": sha,
     }
+    label_model = (meta.get("params") or {}).get("qbiocode_meta", {}).get("label_model")
+    if label_model is not None:                  # off the default label only
+        full["label_model"] = _plain(label_model)
+        full["steps"][1] = (f"label = liability threshold of F: h2 {label_model['h2']:g}, "
+                            f"prevalence {label_model['prevalence']:g} (see label_model)")
     (folder / "meta.yaml").write_text(yaml.safe_dump(full, sort_keys=False))
     return {c: full.get(c) for c in INVENTORY_COLUMNS}
 
@@ -319,7 +331,7 @@ def control_gate(name, k, d, n, bandwidth=1.0):
                        n_qubits=d if fam.fidelity else None)
 
 
-def build(kind, name, k, d, n, seed, noise, bandwidth=1.0):
+def build(kind, name, k, d, n, seed, noise, bandwidth=1.0, h2=1.0, prevalence=0.5):
     """(frame, y, F, latent, meta) of one planned dataset."""
     if kind == "shapes":
         fam = ss.SHAPES[name]
@@ -330,7 +342,7 @@ def build(kind, name, k, d, n, seed, noise, bandwidth=1.0):
     else:
         fam = sq.QUANTUM[name]
         frame, y, F, latent, params = make_quantum(name, n, d, k if k is not None else 2, seed,
-                                                   bandwidth)
+                                                   bandwidth, h2, prevalence)
         meta = {"source": "quantum", "family": f"quantum_{name}", "generator": f"synthetic_quantum.{name}",
                 "role": fam.role, "label_rule": fam.label_rule, "matched_arm": fam.matched_arm,
                 "prediction": fam.prediction, "k_meaning": fam.k_meaning,
@@ -363,6 +375,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--noise", type=float, default=0.01,
                         help="Gaussian feature noise after labelling, reflected back into [0, 1] at "
                              "the cube faces; shapes only (default 0.01)")
+    parser.add_argument("--label-rungs", default="1:0.5",
+                        help="quantum qbiocode families: comma list of h2:prevalence label rungs, "
+                             "each written as its own dataset with the rung appended to the id, "
+                             "e.g. 1:0.5,0.6:0.5,0.6:0.2 (default 1:0.5, the median label). The "
+                             "control gates are judged on the clean label, once per configuration")
     parser.add_argument("--list", action="store_true", help="print the catalogue and exit")
     parser.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
     args = parser.parse_args(argv)
@@ -381,6 +398,17 @@ def main(argv: list[str] | None = None) -> int:
     ks, ds = int_list(args.k, "--k"), int_list(args.d, "--d")
     ns, seeds = int_list(args.n, "--n"), int_list(args.seeds, "--seeds")
     bws = float_list(args.bandwidth, "--bandwidth")
+    try:
+        rungs = [tuple(float(v) for v in r.split(":")) for r in args.label_rungs.split(",")]
+        assert all(len(r) == 2 and 0 < r[0] <= 1 and 0 < r[1] < 1 for r in rungs)
+    except (ValueError, AssertionError):
+        parser.error(f"--label-rungs takes h2:prevalence pairs, h2 in (0, 1] and prevalence in "
+                     f"(0, 1); got {args.label_rungs!r}")
+    noisy = [r for r in rungs if r != (1.0, 0.5)]
+    native = [q for q in quantum if sq.QUANTUM[q].native is not None]
+    if noisy and (shapes or native):
+        parser.error(f"--label-rungs off 1:0.5 applies to the qbiocode quantum families only; "
+                     f"drop {', '.join((['--shapes'] if shapes else []) + native)}")
     if min(ns) < 20:
         parser.error("--n must be at least 20 rows")
     jobs, skips = plan(shapes, quantum, ks, ds, ns, seeds, bws)
@@ -404,18 +432,19 @@ def main(argv: list[str] | None = None) -> int:
             continue
         kept.append(job)
     dropped = len(jobs) - len(kept)
+    kept = [job + (h, p) for job in kept for h, p in (rungs if job[0] == "quantum" else [(1.0, 0.5)])]
     print(f"{len(kept)} datasets to write under {args.out_root}"
           + (f" ({dropped} failed their control gates; --keep-failed-controls keeps them)"
              if dropped else ""))
     if args.dry_run:
-        for kind, name, k, d, n, seed, bw in kept:
-            print("  " + dataset_id(kind, name, k, d, n, seed, bw))
+        for kind, name, k, d, n, seed, bw, h, p in kept:
+            print("  " + dataset_id(kind, name, k, d, n, seed, bw, h, p))
         return 0
     args.out_root.mkdir(parents=True, exist_ok=True)
     rows = []
-    for kind, name, k, d, n, seed, bw in kept:
-        ds_id = dataset_id(kind, name, k, d, n, seed, bw)
-        frame, y, F, latent, meta = build(kind, name, k, d, n, seed, args.noise, bw)
+    for kind, name, k, d, n, seed, bw, h, p in kept:
+        ds_id = dataset_id(kind, name, k, d, n, seed, bw, h, p)
+        frame, y, F, latent, meta = build(kind, name, k, d, n, seed, args.noise, bw, h, p)
         gate = gates.get((name, k, d, n, bw))
         if gate is not None:
             meta["control_gates"] = gate

@@ -97,10 +97,52 @@ original standalone script, and each invocation writes exactly one configuration
 | `$OUT/phi_view/*.csv` | features = local Pauli expectations of the data state (`gs`, `te` only) | the "quantum-feature oracle" arm |
 | `$OUT/meta/*.json` | parameters, label rule, threshold, diagnostics | ignored by QProfiler (only top-level `*.csv` is read) |
 | `$OUT/meta/*_F.npy` | the continuous pre-threshold target F | ignored by QProfiler |
+| `$OUT/meta/*_label.npz` | liability-label arrays `z`, `e`, `posterior` (liability labels only) | ignored by QProfiler |
 
-Labels are `1[F > median(F)]`, so the classes are balanced by construction. `--margin δ`
+By default labels are `1[F > median(F)]`, so the classes are balanced by construction. `--margin δ`
 drops rows with `|F − median| < δ`, removing the ambiguous band around the boundary.
 Keep `F` for any regression or margin analysis; do not treat `sign(F)` as `F`.
+
+### Liability-threshold labels
+
+The default label is noise-free: its Bayes accuracy is 1, and on the full corpus the best
+classical model already reaches balanced accuracy ≥ 0.85 on most datasets, which leaves
+little room to separate methods. Every family can instead draw a **liability-threshold**
+label, the binary-outcome model of quantitative genetics:
+
+```text
+z = (F - mu) / sd            standardised target
+L = sqrt(h2) z + sqrt(1 - h2) e,   e ~ N(0, 1)
+y = 1[L > t]                 t set so that a fraction `prevalence` is positive
+```
+
+| Knob | Flag | Default | Effect |
+|---|---|---|---|
+| `h2` | `--h2` | 1 | share of the liability's variance that comes from F; below 1 some labels flip |
+| `prevalence` | `--prevalence` | 0.5 | fraction of positives |
+| `threshold_from` | `--threshold-from` | `sample` | `reference` sets `mu`, `sd` and `t` on a reference draw shared by every seed (`te`: all 2^n inputs; not available for `eng`, whose target exists only on its own rows) |
+| `n_reference` | `--n-reference` | 4096 | reference rows (`gs`, `hl`, `ql`); for `gs` each one costs a ground state |
+| `label_seed` | `--label-seed` | the data seed | seed of `e` |
+
+Left at the defaults, nothing changes: the output is byte-identical and the metadata gains
+no key. Off the defaults:
+
+- the name gains `_h2-<v>`, `_pi-<v>`, `_ref` and `_ls<seed>`;
+- the metadata gains a `label_model` block, with the parameters and three diagnostics on
+  the rows written: `bayes_auc` and `bayes_balanced_accuracy`, the ceiling no model can
+  beat, and `label_noise_rate`;
+- `threshold` becomes the noise-free boundary in F's units, where the posterior is ½.
+
+Because the noise has its own random stream, a ladder such as
+`h2=[1, 0.8, 0.6], prevalence=[0.5, 0.2]` writes datasets with identical rows, features and
+F, differing only in their labels, so comparisons along the ladder are paired. Report
+scores against the ceiling: for AUC, `(AUC − 0.5) / (bayes_auc − 0.5)`.
+
+On the engineered positive control (`eng`, `qiskit` map, n = 4), a pilot found that
+lowering `h2` widens a matched-kernel advantage that already exists: AUC +0.14 at
+`h2 = 1`, rising to +0.17 to +0.26 at `h2` 0.8–0.4, while the classical models fall towards
+chance. On `ql_zz` and `eng_unit`, where the matched kernel had no edge, lowering `h2`
+did not create one. Treat this as one pilot, not a guarantee.
 
 A dataset's name encodes the parameters that identify it, not every knob — no family's
 name carries the row count, and `ql`'s carries neither `reps` nor `entanglement`. A sweep

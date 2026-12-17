@@ -42,15 +42,18 @@ import numpy as np
 from .quantum_core import (
     DATA_MAPS,
     Pauli,
+    apply_label_model,
     as_float_list,
     as_list,
     blas_limit,
+    check_label_model,
     engineered_labels,
     ensure_unique_names,
     expvals,
+    label_suffix,
+    liability_labels,
     rbf,
     reject_name_for_sweep,
-    threshold,
     write_dataset,
     zz_feature_state,
 )
@@ -75,7 +78,8 @@ def _engineered_kernel_name(n, gamma_q, seed, data_map="qiskit"):
 
 
 def _engineered_kernel_dataset(save_path, name, n, n_rows, gamma_q, reps, entanglement,
-                               lam, margin, seed, blas_threads, data_map):
+                               lam, margin, seed, blas_threads, data_map, h2=1.0,
+                               prevalence=0.5, label_seed=None):
     """Build and write one engineered-kernel dataset."""
     rng = np.random.default_rng(seed)
     with blas_limit(n, blas_threads):
@@ -89,16 +93,18 @@ def _engineered_kernel_dataset(save_path, name, n, n_rows, gamma_q, reps, entang
             y_gc, g_gc = engineered_labels(rbf(X, gc), K_Q, lam)[:2]
             if g is None or g_gc < g:
                 gamma_c, g, yc = gc, g_gc, y_gc
-        thr, keep = threshold(yc, margin)
-        y = (yc > thr).astype(int)
+        y, keep, lab = liability_labels(yc, margin, h2, prevalence,
+                                        noise_seed=seed if label_seed is None else label_seed)
+        thr = lab["threshold"]
         meta = dict(family="eng", n=n, reps=reps, entanglement=entanglement, data_map=data_map,
                     gamma_q=gamma_q,
                     gamma_c_adversary=gamma_c, lam=lam, threshold=thr, margin=margin, seed=seed,
                     diagnostics={"g_continuous": g, "g2_continuous": g * g,
                                  "note": "g is for the CONTINUOUS target; the binarized label's separation "
                                          "must be measured (e.g. boundary-complexity ratio), not assumed"})
+        apply_label_model(meta, lab)
         return write_dataset(save_path, name, X[keep], [f"x{i}" for i in range(n)],
-                             y[keep], yc[keep], meta)
+                             y[keep], yc[keep], meta, label_arrays=lab.get("arrays"))
 
 
 def generate_engineered_kernel_datasets(
@@ -114,6 +120,10 @@ def generate_engineered_kernel_datasets(
     random_state=0,
     blas_threads=1,
     data_map="qiskit",
+    h2=1.0,
+    prevalence=0.5,
+    threshold_from="sample",
+    label_seed=None,
 ):
     """
     Generate datasets whose labels saturate the quantum-advantage bound.
@@ -168,6 +178,21 @@ def generate_engineered_kernel_datasets(
         Data map of the feature map the labels are built against. ``'qiskit'``
         targets QProfiler's ``qsvc``, ``'unit'`` targets its ``pqk``. Not swept;
         the non-default value adds a ``_dmunit`` suffix to the dataset name.
+    h2 : float or list of float, default=1.0
+        Share of the label's liability that comes from the engineered target; the
+        rest is Gaussian noise. ``1`` is the noise-free label. Swept; off 1 it adds
+        ``_h2-<value>`` to the name. See
+        :func:`~qbiocode.data_generation.quantum_core.liability_labels`.
+    prevalence : float or list of float, default=0.5
+        Fraction of positives. Swept; off 0.5 it adds ``_pi-<value>``.
+    threshold_from : {'sample'}, default='sample'
+        Only ``'sample'``: the engineered target is built on the drawn rows themselves
+        (it is the vector saturating the bound for *their* kernel matrices), so it has
+        no population a reference draw could sample.
+    label_seed : int, optional
+        Seed of the label noise; ``None`` uses ``random_state``. Changing it redraws
+        the labels and leaves every feature unchanged. Adds ``_ls<seed>`` below
+        ``h2 = 1``.
 
     Returns
     -------
@@ -179,8 +204,9 @@ def generate_engineered_kernel_datasets(
     ------
     ValueError
         If ``name`` is given for a sweep of more than one configuration, if the
-        sweep would write two datasets to the same name, or if ``data_map`` is
-        not one of ``'qiskit'`` or ``'unit'``.
+        sweep would write two datasets to the same name, if ``data_map`` is
+        not one of ``'qiskit'`` or ``'unit'``, or if ``threshold_from`` is
+        ``'reference'``.
 
     Notes
     -----
@@ -202,19 +228,30 @@ def generate_engineered_kernel_datasets(
         )
     if save_path is None:
         save_path = "quantum_data"
+    rungs = check_label_model(h2, prevalence, threshold_from, label_seed=label_seed)
+    if threshold_from == "reference":
+        raise ValueError(
+            "threshold_from='reference' is not available for eng: its target is the vector "
+            "that saturates the geometric-difference bound for the drawn rows' own kernel "
+            "matrices, so it is defined on those rows only and has no population to draw a "
+            "reference from. Use threshold_from='sample'."
+        )
     configurations = list(itertools.product(
-        as_list(n_qubits), as_list(n_samples), as_float_list(gamma_q), as_list(random_state)
+        as_list(n_qubits), as_list(n_samples), as_float_list(gamma_q), as_list(random_state),
+        rungs,
     ))
     reject_name_for_sweep(
-        name, len(configurations), ["n_qubits", "n_samples", "gamma_q", "random_state"]
+        name, len(configurations),
+        ["n_qubits", "n_samples", "gamma_q", "random_state", "h2", "prevalence"],
     )
-    names = [name or _engineered_kernel_name(n, gq, seed, data_map)
-             for n, _, gq, seed in configurations]
+    names = [name or (_engineered_kernel_name(n, gq, seed, data_map)
+                      + label_suffix(h, p, threshold_from, label_seed))
+             for n, _, gq, seed, (h, p) in configurations]
     ensure_unique_names(names, unnamed_knobs=["n_samples"])
     metas = []
-    for (n, n_rows, gq, seed), dataset_name in zip(configurations, names):
+    for (n, n_rows, gq, seed, (h, p)), dataset_name in zip(configurations, names):
         metas.append(_engineered_kernel_dataset(
             save_path, dataset_name, n, n_rows, gq, reps, entanglement,
-            float(lam), float(margin), seed, blas_threads, data_map,
+            float(lam), float(margin), seed, blas_threads, data_map, h, p, label_seed,
         ))
     return metas

@@ -39,17 +39,22 @@ import numpy as np
 from .quantum_core import (
     DATA_MAPS,
     ENTANGLEMENTS,
+    N_REFERENCE,
     Pauli,
+    apply_label_model,
     as_float_list,
     as_list,
     blas_limit,
+    check_label_model,
     ensure_unique_names,
     evo_encoding_state,
     expvals,
     heisenberg_terms,
+    label_suffix,
+    liability_labels,
     pauli_sum,
+    reference_rng,
     reject_name_for_sweep,
-    threshold,
     write_dataset,
     zz_feature_state,
 )
@@ -82,7 +87,8 @@ def _quantum_label_name(n, encoding, tau, seed, data_map="qiskit", concept_seed=
 
 def _quantum_label_dataset(save_path, name, n, n_rows, encoding, tau, reps, entanglement,
                            margin, seed, blas_threads, data_map, concept_seed=None,
-                           bandwidth=1.0):
+                           bandwidth=1.0, h2=1.0, prevalence=0.5, threshold_from="sample",
+                           n_reference=N_REFERENCE, label_seed=None):
     """Build and write one quantum-label dataset."""
     rng = np.random.default_rng(seed)
     with blas_limit(n, blas_threads):
@@ -95,15 +101,24 @@ def _quantum_label_dataset(save_path, name, n, n_rows, encoding, tau, reps, enta
         E, V = np.linalg.eigh(Hh)
         U = (V * np.exp(-1j * E * tau)) @ V.conj().T
         obs = [Pauli(n, {0: "Z"})]
-        F = []
-        for x in X:
-            xb = x if bandwidth == 1.0 else bandwidth * x
-            psi = (zz_feature_state(xb, reps, entanglement, data_map) if encoding == "zz"
-                   else evo_encoding_state(xb))
-            F.append(expvals(U @ psi, obs)[0, 0])
-        F = np.array(F)
-        thr, keep = threshold(F, margin)
-        y = (F > thr).astype(int)
+
+        def target(inputs):
+            out = []
+            for x in inputs:
+                xb = x if bandwidth == 1.0 else bandwidth * x
+                psi = (zz_feature_state(xb, reps, entanglement, data_map) if encoding == "zz"
+                       else evo_encoding_state(xb))
+                out.append(expvals(U @ psi, obs)[0, 0])
+            return np.array(out)
+
+        F = target(X)
+        # Reference inputs come from the shared reference stream, so with a concept_seed
+        # every random_state is thresholded on the same population.
+        F_ref = (target(reference_rng().uniform(0, 1, size=(n_reference, n)))
+                 if threshold_from == "reference" else None)
+        y, keep, lab = liability_labels(F, margin, h2, prevalence, F_ref,
+                                        noise_seed=seed if label_seed is None else label_seed)
+        thr = lab["threshold"]
         meta = dict(family="ql", n=n, encoding=encoding, reps=reps, entanglement=entanglement,
                     data_map=data_map if encoding == "zz" else None, tau=tau,
                     label_rule="1[<Z0> > median] after exp(-i H_heis tau) U_enc(x)|0>",
@@ -114,8 +129,9 @@ def _quantum_label_dataset(save_path, name, n, n_rows, encoding, tau, reps, enta
             meta["concept_seed"] = concept_seed
         if bandwidth != 1.0:
             meta["bandwidth"] = bandwidth
+        apply_label_model(meta, lab)
         return write_dataset(save_path, name, X[keep], [f"x{i}" for i in range(n)],
-                             y[keep], F[keep], meta)
+                             y[keep], F[keep], meta, label_arrays=lab.get("arrays"))
 
 
 def generate_quantum_label_datasets(
@@ -133,12 +149,18 @@ def generate_quantum_label_datasets(
     data_map="qiskit",
     concept_seed=None,
     bandwidth=1.0,
+    h2=1.0,
+    prevalence=0.5,
+    threshold_from="sample",
+    n_reference=N_REFERENCE,
+    label_seed=None,
 ):
     """
     Generate datasets with classical features and circuit-generated labels.
 
     Sweeps the Cartesian product of ``n_qubits``, ``n_samples``, ``encoding``,
-    ``tau`` and ``random_state``, writing one dataset per combination.
+    ``tau``, ``random_state``, ``h2`` and ``prevalence``, writing one dataset per
+    combination.
 
     Parameters
     ----------
@@ -190,6 +212,24 @@ def generate_quantum_label_datasets(
         The inputs are encoded as ``bandwidth * x``, the scale QProfiler's ``qsvc``,
         ``pqk`` and ``qpl`` take as ``bandwidth``. The written features stay ``x``.
         Not swept; off 1.0 it adds a ``_bw<value>`` suffix to the name.
+    h2 : float or list of float, default=1.0
+        Share of the label's liability that comes from ``<Z0>``; the rest is Gaussian
+        noise. ``1`` is the noise-free label. Swept; off 1 it adds ``_h2-<value>`` to
+        the name. See :func:`~qbiocode.data_generation.quantum_core.liability_labels`.
+    prevalence : float or list of float, default=0.5
+        Fraction of positives. Swept; off 0.5 it adds ``_pi-<value>``.
+    threshold_from : {'sample', 'reference'}, default='sample'
+        Set the threshold on the rows drawn, which fixes the sample's prevalence
+        exactly, or on ``n_reference`` inputs from a reference stream shared by every
+        seed, so that seeds of one ``concept_seed`` share one label rule.
+        ``'reference'`` adds ``_ref`` and costs ``n_reference`` extra circuit
+        evaluations.
+    n_reference : int, default=4096
+        Reference inputs for ``threshold_from='reference'``.
+    label_seed : int, optional
+        Seed of the label noise; ``None`` uses ``random_state``. Changing it redraws
+        the labels and leaves every feature unchanged. Adds ``_ls<seed>`` below
+        ``h2 = 1``.
 
     Returns
     -------
@@ -244,19 +284,24 @@ def generate_quantum_label_datasets(
         raise ValueError(
             f"unknown entanglement {entanglement!r}; choose from {list(ENTANGLEMENTS)}."
         )
+    rungs = check_label_model(h2, prevalence, threshold_from, n_reference, label_seed)
     configurations = list(itertools.product(
-        as_list(n_qubits), as_list(n_samples), encodings, as_float_list(tau), as_list(random_state)
+        as_list(n_qubits), as_list(n_samples), encodings, as_float_list(tau), as_list(random_state),
+        rungs,
     ))
     reject_name_for_sweep(
-        name, len(configurations), ["n_qubits", "n_samples", "encoding", "tau", "random_state"]
+        name, len(configurations),
+        ["n_qubits", "n_samples", "encoding", "tau", "random_state", "h2", "prevalence"],
     )
-    names = [name or _quantum_label_name(n, enc, t, seed, data_map, concept_seed, bandwidth)
-             for n, _, enc, t, seed in configurations]
+    names = [name or (_quantum_label_name(n, enc, t, seed, data_map, concept_seed, bandwidth)
+                      + label_suffix(h, p, threshold_from, label_seed))
+             for n, _, enc, t, seed, (h, p) in configurations]
     ensure_unique_names(names, unnamed_knobs=["n_samples"])
     metas = []
-    for (n, n_rows, enc, t, seed), dataset_name in zip(configurations, names):
+    for (n, n_rows, enc, t, seed, (h, p)), dataset_name in zip(configurations, names):
         metas.append(_quantum_label_dataset(
             save_path, dataset_name, n, n_rows, enc, t, reps, entanglement,
             float(margin), seed, blas_threads, data_map, concept_seed, bandwidth,
+            h, p, threshold_from, int(n_reference), label_seed,
         ))
     return metas

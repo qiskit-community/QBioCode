@@ -70,39 +70,43 @@ def angle_encoding(n, d, k, rng, srng):
 # ---- the qbiocode.data_generation families -------------------------------------------
 
 def _qbiocode_family(kind: str, n: int, d: int, k: int, seed: int, concept_seed=None,
-                     bandwidth: float = 1.0) -> tuple[pd.DataFrame, np.ndarray, dict]:
+                     bandwidth: float = 1.0, h2: float = 1.0,
+                     prevalence: float = 0.5) -> tuple[pd.DataFrame, np.ndarray, dict]:
     """Run one qbiocode generator into a scratch directory and read its x_view back.
 
     ``concept_seed`` and ``bandwidth`` reach the ql generators only (the others draw their
-    concept from ``seed`` and have no bandwidth). Returns (features + 'label' frame,
-    continuous target F, the generator's meta).
+    concept from ``seed`` and have no bandwidth). ``h2`` and ``prevalence`` select the
+    generator's liability-threshold label (defaults: its median label, unchanged); the
+    label noise has its own stream, so the features do not depend on them. Returns
+    (features + 'label' frame, continuous target F, the generator's meta).
     """
     from qbiocode import data_generation as dg
 
+    lab = dict(h2=h2, prevalence=prevalence)
     with tempfile.TemporaryDirectory(prefix="qbc_synth_") as tmp:
         name = f"{kind}_tmp"
         if kind in ("gs_sparse", "gs_e2e"):
             dg.generate_ground_state_datasets(
                 n_qubits=[(d + 1) // 2], n_samples=[n], label=[kind[3:]], save_path=tmp,
-                name=name, random_state=seed)
+                name=name, random_state=seed, **lab)
         elif kind == "te":
             dg.generate_time_evolution_datasets(
                 n_qubits=[d], n_samples=[n], taus=[k / 2.0], save_path=tmp, name=name,
-                random_state=seed)
+                random_state=seed, **lab)
             name = f"{name}_tau{k / 2.0:g}"
         elif kind == "hl":
             dg.generate_hamiltonian_learning_datasets(
                 n_qubits=[d // 2], n_samples=[n], times=[0.5], save_path=tmp, name=name,
-                random_state=seed)
+                random_state=seed, **lab)
         elif kind in ("ql_zz", "ql_evo"):
             dg.generate_quantum_label_datasets(
                 n_qubits=[d], n_samples=[n], encoding=[kind[3:]], tau=[k / 2.0],
                 save_path=tmp, name=name, random_state=seed, concept_seed=concept_seed,
-                bandwidth=bandwidth)
+                bandwidth=bandwidth, **lab)
         elif kind in ("eng_qiskit", "eng_unit"):
             dg.generate_engineered_kernel_datasets(
                 n_qubits=[d], n_samples=[n], save_path=tmp, name=name, random_state=seed,
-                data_map=kind[4:])
+                data_map=kind[4:], **lab)
         else:
             raise ValueError(f"unknown qbiocode family {kind!r}")
         frame = pd.read_csv(os.path.join(tmp, "x_view", f"{name}.csv"))

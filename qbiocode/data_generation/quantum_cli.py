@@ -11,7 +11,13 @@ Installed as ``qdata-gen``, and runnable as
     qdata-gen ql  --encoding zz --n 8 --N 400 --tau 1 --reps 2 --entanglement linear \\
                   --seed 0 --out qdata
     qdata-gen eng --n 6 --N 300 --gamma_q 1.0                --seed 0 --out qdata
+    qdata-gen ql  --n 8 --N 400 --h2 0.6 --prevalence 0.2    --seed 0 --out qdata
     qdata-gen selftest
+
+``--h2``, ``--prevalence``, ``--threshold-from`` and ``--label-seed`` switch any family
+from the median label to a liability-threshold label (see
+:func:`~qbiocode.data_generation.quantum_core.liability_labels`). Left at their defaults
+they change nothing, so every command above writes what it always wrote.
 
 The flags and their defaults are those of the original standalone ``qdata_gen.py``
 script, so commands written against it keep working unchanged and produce
@@ -118,6 +124,26 @@ def build_parser():
                         help="eng: RBF bandwidth of the quantum kernel (default: 1.0)")
     parser.add_argument("--lam", type=float, default=1e-3,
                         help="eng: ridge on K_C before inversion (default: 1e-3)")
+    parser.add_argument("--h2", type=float, default=1.0,
+                        help="liability label: share of the liability that comes from the "
+                             "target F, the rest Gaussian noise; 1 = noise-free (default: 1). "
+                             "Off 1 adds '_h2-<value>' to the name")
+    parser.add_argument("--prevalence", type=float, default=0.5,
+                        help="liability label: fraction of positives (default: 0.5). "
+                             "Off 0.5 adds '_pi-<value>' to the name")
+    parser.add_argument("--threshold-from", "--threshold_from", choices=["sample", "reference"],
+                        default="sample", dest="threshold_from",
+                        help="set the label threshold on the rows drawn (default), or on a "
+                             "reference draw shared by every seed (te: all 2^n inputs; not "
+                             "available for eng). 'reference' adds '_ref' to the name")
+    parser.add_argument("--n-reference", "--n_reference", type=int, default=4096,
+                        dest="n_reference",
+                        help="gs/hl/ql: reference rows for --threshold-from reference "
+                             "(default: 4096)")
+    parser.add_argument("--label-seed", "--label_seed", type=int, default=None,
+                        dest="label_seed",
+                        help="seed of the label noise when --h2 < 1 (default: --seed); "
+                             "redraws labels, never features. Adds '_ls<seed>' to the name")
     parser.add_argument("--blas-threads", "--blas_threads", type=int, default=1,
                         dest="blas_threads",
                         help="BLAS threads for the small dense linear algebra; 0 leaves "
@@ -155,21 +181,24 @@ def main(argv=None):
 
     common = dict(n_qubits=args.n, n_samples=args.N, margin=args.margin,
                   save_path=args.out, name=args.name, random_state=args.seed,
-                  blas_threads=blas_threads)
+                  blas_threads=blas_threads, h2=args.h2, prevalence=args.prevalence,
+                  threshold_from=args.threshold_from, label_seed=args.label_seed)
+    # te thresholds on its exact input cube and eng has no reference, so neither takes it.
+    referenced = dict(common, n_reference=args.n_reference)
     if args.family == "gs":
         generate_ground_state_datasets(
             label=args.label, kappa=args.kappa, n_terms=args.s, shots=args.shots,
-            J_range=(args.J_lo, args.J_hi), h_range=(args.h_lo, args.h_hi), **common)
+            J_range=(args.J_lo, args.J_hi), h_range=(args.h_lo, args.h_hi), **referenced)
     elif args.family == "te":
         generate_time_evolution_datasets(
             taus=args.taus, n_terms=args.s, disorder=args.te_w, shots=args.shots, **common)
     elif args.family == "hl":
         generate_hamiltonian_learning_datasets(
-            times=args.times, shots=args.shots, longitudinal_field=args.g, **common)
+            times=args.times, shots=args.shots, longitudinal_field=args.g, **referenced)
     elif args.family == "ql":
         generate_quantum_label_datasets(
             encoding=args.encoding, tau=args.tau, reps=args.reps,
-            entanglement=args.entanglement, data_map=args.data_map, **common)
+            entanglement=args.entanglement, data_map=args.data_map, **referenced)
     elif args.family == "eng":
         generate_engineered_kernel_datasets(
             gamma_q=args.gamma_q, reps=args.reps, entanglement=args.entanglement,

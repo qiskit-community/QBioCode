@@ -38,19 +38,24 @@ import itertools
 import numpy as np
 
 from .quantum_core import (
+    N_REFERENCE,
     Pauli,
+    apply_label_model,
     as_float_list,
     as_list,
     blas_limit,
+    check_label_model,
     ensure_unique_names,
     even_sector_ground_state,
     expvals,
     ising_terms,
+    label_suffix,
+    liability_labels,
     pool_z2_even,
+    reference_rng,
     reject_name_for_sweep,
     shot_noise,
     sparse_observable,
-    threshold,
     write_dataset,
 )
 
@@ -66,8 +71,23 @@ def _ground_state_name(label, n, kappa, seed):
     return f"gs_{label}_n{n}_k{kappa}_s{seed}"
 
 
+def _reference_target(n, n_reference, label, kappa, J_range, h_range, pool, S, alpha):
+    """The label's target on ``n_reference`` couplings from the shared reference stream."""
+    rng = reference_rng()
+    zz_e2e = Pauli(n, {0: "Z", n - 1: "Z"})
+    F = []
+    for _ in range(n_reference):
+        J = rng.uniform(J_range[0], J_range[1], n - 1)
+        h = rng.uniform(h_range[0], h_range[1], n)
+        psi = even_sector_ground_state(n, ising_terms(n, J, h, kappa=kappa))[0]
+        F.append(expvals(psi, pool)[0][S] @ alpha if label == "sparse"
+                 else expvals(psi, [zz_e2e])[0, 0])
+    return np.array(F)
+
+
 def _ground_state_dataset(save_path, name, n, n_rows, label, n_terms, kappa, J_range, h_range,
-                          margin, shots, seed, blas_threads):
+                          margin, shots, seed, blas_threads, h2=1.0, prevalence=0.5,
+                          threshold_from="sample", n_reference=N_REFERENCE, label_seed=None):
     """Build and write one ground-state dataset. See :func:`generate_ground_state_datasets`."""
     rng = np.random.default_rng(seed)
     with blas_limit(n, blas_threads):
@@ -92,8 +112,13 @@ def _ground_state_dataset(save_path, name, n, n_rows, label, n_terms, kappa, J_r
         else:                                   # end-to-end correlator, deliberately NOT in the local pool
             F = E2E
             rule = {"observable": [zz_e2e.label], "alpha": [1.0]}
-        thr, keep = threshold(F, margin)
-        y = (F > thr).astype(int)
+        F_ref = (_reference_target(n, n_reference, label, kappa, J_range, h_range, pool,
+                                   S if label == "sparse" else None,
+                                   alpha if label == "sparse" else None)
+                 if threshold_from == "reference" else None)
+        y, keep, lab = liability_labels(F, margin, h2, prevalence, F_ref,
+                                        noise_seed=seed if label_seed is None else label_seed)
+        thr = lab["threshold"]
         phi_obs = shot_noise(PHI, shots, rng)
         # classical-twin diagnostic for the Fisher-type product criterion (e2e only):
         diag = {"even_sector_gap_min": float(np.min(gaps)), "even_sector_gap_median": float(np.median(gaps)),
@@ -125,9 +150,11 @@ def _ground_state_dataset(save_path, name, n, n_rows, label, n_terms, kappa, J_r
         meta = dict(family="gs", n=n, kappa=kappa, J=[J_range[0], J_range[1]], h=[h_range[0], h_range[1]],
                     label_rule=rule, threshold=thr, margin=margin, shots=shots, seed=seed,
                     diagnostics=diag)
+        apply_label_model(meta, lab)
         xcols = [f"J{i}" for i in range(n - 1)] + [f"h{i}" for i in range(n)]
         return write_dataset(save_path, name, X[keep], xcols, y[keep], F[keep], meta,
-                             phi_obs[keep], [p.label for p in pool])
+                             phi_obs[keep], [p.label for p in pool],
+                             label_arrays=lab.get("arrays"))
 
 
 def generate_ground_state_datasets(
@@ -144,12 +171,18 @@ def generate_ground_state_datasets(
     name=None,
     random_state=0,
     blas_threads=1,
+    h2=1.0,
+    prevalence=0.5,
+    threshold_from="sample",
+    n_reference=N_REFERENCE,
+    label_seed=None,
 ):
     """
     Generate ground-state observable-learning datasets.
 
     Sweeps the Cartesian product of ``n_qubits``, ``n_samples``, ``label``,
-    ``kappa`` and ``random_state``, writing one dataset per combination. Every
+    ``kappa``, ``random_state``, ``h2`` and ``prevalence``, writing one dataset per
+    combination. Every
     configuration gets a fresh generator seeded from its own entry of
     ``random_state``, so a dataset does not depend on where it fell in the sweep
     and a one-element sweep reproduces a single-configuration call exactly.
@@ -194,6 +227,23 @@ def generate_ground_state_datasets(
         BLAS threads for the diagonalisation loop. One is much faster here than
         the default -- these matrices are small enough that threading costs more
         than it saves. Pass ``None`` to leave threading untouched.
+    h2 : float or list of float, default=1.0
+        Share of the label's liability that comes from the ground-state target; the
+        rest is Gaussian noise. ``1`` is the noise-free label. Swept; off 1 it adds
+        ``_h2-<value>`` to the name. See
+        :func:`~qbiocode.data_generation.quantum_core.liability_labels`.
+    prevalence : float or list of float, default=0.5
+        Fraction of positives. Swept; off 0.5 it adds ``_pi-<value>``.
+    threshold_from : {'sample', 'reference'}, default='sample'
+        Set the threshold on the rows drawn, or on ``n_reference`` couplings from a
+        reference stream shared by every seed. ``'reference'`` adds ``_ref`` and costs
+        ``n_reference`` extra ground states, as many as that many more rows.
+    n_reference : int, default=4096
+        Reference couplings for ``threshold_from='reference'``.
+    label_seed : int, optional
+        Seed of the label noise; ``None`` uses ``random_state``. Changing it redraws
+        the labels and leaves every feature unchanged. Adds ``_ls<seed>`` below
+        ``h2 = 1``.
 
     Returns
     -------
@@ -222,19 +272,24 @@ def generate_ground_state_datasets(
     print("Generating ground-state observable datasets...")
     if save_path is None:
         save_path = "quantum_data"
+    rungs = check_label_model(h2, prevalence, threshold_from, n_reference, label_seed)
     configurations = list(itertools.product(
-        as_list(n_qubits), as_list(n_samples), as_list(label), as_float_list(kappa), as_list(random_state)
+        as_list(n_qubits), as_list(n_samples), as_list(label), as_float_list(kappa), as_list(random_state),
+        rungs,
     ))
     reject_name_for_sweep(
-        name, len(configurations), ["n_qubits", "n_samples", "label", "kappa", "random_state"]
+        name, len(configurations),
+        ["n_qubits", "n_samples", "label", "kappa", "random_state", "h2", "prevalence"],
     )
-    names = [name or _ground_state_name(lab, n, kap, seed)
-             for n, _, lab, kap, seed in configurations]
+    names = [name or (_ground_state_name(lab, n, kap, seed)
+                      + label_suffix(h, p, threshold_from, label_seed))
+             for n, _, lab, kap, seed, (h, p) in configurations]
     ensure_unique_names(names, unnamed_knobs=["n_samples"])
     metas = []
-    for (n, n_rows, lab, kap, seed), dataset_name in zip(configurations, names):
+    for (n, n_rows, lab, kap, seed, (h, p)), dataset_name in zip(configurations, names):
         metas.append(_ground_state_dataset(
             save_path, dataset_name, n, n_rows, lab, n_terms, kap, J_range, h_range,
-            float(margin), shots, seed, blas_threads,
+            float(margin), shots, seed, blas_threads, h, p, threshold_from, int(n_reference),
+            label_seed,
         ))
     return metas

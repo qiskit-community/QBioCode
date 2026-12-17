@@ -24,6 +24,8 @@ Datasets are written in the layout QProfiler can consume::
     <save_path>/phi_view/<name>.csv   features = local Pauli expectation values
     <save_path>/meta/<name>.json      parameters, label rule, threshold, diagnostics
     <save_path>/meta/<name>_F.npy     continuous pre-threshold quantity F
+    <save_path>/meta/<name>_label.npz liability-label arrays (z, e, posterior);
+                                      written only off the default label rule
 
 The two feature views live in separate directories because QProfiler reads every
 ``*.csv`` in ``folder_path`` non-recursively and would otherwise treat both views
@@ -44,6 +46,7 @@ how work was partitioned across threads.
 """
 
 import contextlib
+import itertools
 import json
 import os
 
@@ -858,7 +861,282 @@ def threshold(F, margin):
     return thr, keep
 
 
-def write_dataset(save_path, name, X, xcols, y, F, meta, phi=None, phicols=None):
+# ----------------------------------------------------------------------------- liability labels
+
+#: Where a liability threshold may be set: on the rows drawn (the default, which balances
+#: the sample exactly) or on a reference draw of the same concept (a population threshold).
+THRESHOLD_FROM = ("sample", "reference")
+
+#: Reference rows drawn for ``threshold_from='reference'``. The quantile of the reference
+#: target has a standard error near ``sqrt(pi (1 - pi) / n_reference)`` standard deviations
+#: of F at the threshold -- about 0.008 at 4096 rows, against 0.025 for a 400-row sample.
+N_REFERENCE = 4096
+
+#: Entropy of the reference stream. One fixed stream for every seed, so the seeds of one
+#: concept share one reference -- and therefore one threshold -- instead of each moving it
+#: by its own sampling error. Two words, so no single-integer ``random_state`` can equal it.
+REFERENCE_ENTROPY = (0x52454652, 0x51424331)
+
+#: Second entropy word of the label-noise stream ``[noise_seed, LABEL_NOISE_KEY]``. Kept
+#: apart from every data stream, so changing ``h2`` or ``label_seed`` never moves a feature.
+LABEL_NOISE_KEY = 0x4C4E4F49
+
+#: The label rule recorded under ``label_model`` in the metadata.
+LIABILITY_RULE = "y = 1[sqrt(h2) z + sqrt(1 - h2) e > t]; z = (F - mu) / sd; e ~ N(0, 1)"
+
+
+def reference_rng():
+    """The generator every family draws its reference rows from. See :data:`REFERENCE_ENTROPY`."""
+    return np.random.default_rng(REFERENCE_ENTROPY)
+
+
+def is_default_label_model(h2, prevalence, threshold_from="sample"):
+    """True for the original rule, ``1[F > median(F)]``, which writes byte-identical output."""
+    return h2 == 1.0 and prevalence == 0.5 and threshold_from == "sample"
+
+
+def check_label_model(h2, prevalence, threshold_from="sample", n_reference=N_REFERENCE,
+                      label_seed=None):
+    """Validate the liability-threshold knobs, before a sweep computes anything.
+
+    Parameters
+    ----------
+    h2 : float or list of float
+        Share of the liability's variance carried by the target F. Each value must lie in
+        ``(0, 1]``.
+    prevalence : float or list of float
+        Fraction of positives. Each value must lie in ``(0, 1)``.
+    threshold_from : {'sample', 'reference'}
+        Where the threshold is set.
+    n_reference : int
+        Reference rows, used only with ``threshold_from='reference'``. Must be at least 2.
+    label_seed : int, optional
+        Seed of the label-noise stream; ``None`` reuses the data seed.
+
+    Returns
+    -------
+    list of tuple of float
+        The ``(h2, prevalence)`` rungs, in sweep order.
+
+    Raises
+    ------
+    ValueError
+        If any value is out of range.
+    """
+    rungs = list(itertools.product(as_float_list(h2), as_float_list(prevalence)))
+    for h, p in rungs:
+        if not (np.isfinite(h) and 0.0 < h <= 1.0):
+            raise ValueError(
+                f"h2 must lie in (0, 1], got {h!r}: it is the share of the liability's "
+                f"variance that comes from F, so 1 is a noise-free label and values near 0 "
+                f"are almost pure noise."
+            )
+        if not (np.isfinite(p) and 0.0 < p < 1.0):
+            raise ValueError(f"prevalence must lie strictly between 0 and 1, got {p!r}.")
+    if threshold_from not in THRESHOLD_FROM:
+        raise ValueError(
+            f"threshold_from must be one of {list(THRESHOLD_FROM)}, got {threshold_from!r}."
+        )
+    if isinstance(n_reference, (bool, np.bool_)) or int(n_reference) != n_reference \
+            or n_reference < 2:
+        raise ValueError(f"n_reference must be an integer >= 2, got {n_reference!r}.")
+    if label_seed is not None:
+        if isinstance(label_seed, (bool, np.bool_)) or int(label_seed) != label_seed \
+                or label_seed < 0:
+            raise ValueError(
+                f"label_seed must be a non-negative integer or None, got {label_seed!r}."
+            )
+        if all(h == 1.0 for h, _ in rungs):
+            raise ValueError(
+                "label_seed seeds the label noise, and h2 = 1 has none: with no rung below "
+                "h2 = 1 it would change only the dataset name. Drop it, or add an h2 < 1."
+            )
+    return rungs
+
+
+def label_suffix(h2=1.0, prevalence=0.5, threshold_from="sample", label_seed=None):
+    """The dataset-name suffix of a label model; empty for the default, so old names stand.
+
+    ``label_seed`` appears only below ``h2 = 1``, the only rungs it changes.
+
+    Examples
+    --------
+    >>> from qbiocode.data_generation.quantum_core import label_suffix
+    >>> label_suffix()
+    ''
+    >>> label_suffix(0.6, 0.2, "reference", 3)
+    '_h2-0.6_pi-0.2_ref_ls3'
+    """
+    suffix = ""
+    if h2 != 1.0:
+        suffix += f"_h2-{h2:g}"
+    if prevalence != 0.5:
+        suffix += f"_pi-{prevalence:g}"
+    if threshold_from != "sample":
+        suffix += "_ref"
+    if label_seed is not None and h2 != 1.0:
+        suffix += f"_ls{label_seed}"
+    return suffix
+
+
+def _rank_auc(y, score):
+    """Mann-Whitney AUC of ``score`` for binary ``y``, ties counted as one half."""
+    from scipy.stats import rankdata
+
+    y = np.asarray(y, bool)
+    n1, n0 = int(y.sum()), int((~y).sum())
+    ranks = rankdata(score)
+    return float((ranks[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def liability_labels(F, margin=0.0, h2=1.0, prevalence=0.5, F_ref=None, noise_seed=0):
+    """Binary labels from a liability-threshold model of the continuous target ``F``.
+
+    The target is standardised, ``z = (F - mu) / sd``, and mixed with independent noise
+    into a liability ``L = sqrt(h2) z + sqrt(1 - h2) e`` with ``e ~ N(0, 1)``. The label is
+    ``1[L > t]``, with ``t`` set so that a fraction ``prevalence`` is positive. Because
+    ``F`` is known, so is each row's Bayes posterior,
+    ``p* = P(y = 1 | F) = Phi((sqrt(h2) z - t) / sqrt(1 - h2))``. That gives every dataset
+    a known ceiling: no model on any features can beat ``p*``, which sees the target itself.
+
+    Parameters
+    ----------
+    F : ndarray of shape (N,)
+        Continuous target of the rows drawn.
+    margin : float, default=0.0
+        Drop rows with ``|F - threshold| < margin``. ``threshold`` is the noise-free
+        boundary in F's units, where ``p* = 1/2``. With ``h2 < 1`` this removes the rows
+        whose *expected* label is ambiguous, but noise can still flip the rest; normally
+        use one of ``margin`` and ``h2`` and not both.
+    h2 : float, default=1.0
+        Share of the liability's variance that comes from ``F``. ``1`` is a noise-free
+        label; ``0.5`` makes noise as large as the signal.
+    prevalence : float, default=0.5
+        Fraction of positives.
+    F_ref : ndarray, optional
+        Target on a reference draw of the same concept. If given, ``mu``, ``sd`` and
+        ``t`` come from it: a population threshold shared by every sample of the concept,
+        under which a sample's own prevalence varies by its sampling error. If omitted,
+        they come from ``F``, and the sample's prevalence is exact.
+    noise_seed : int, default=0
+        Seed of the noise ``e``, drawn from its own stream
+        ``default_rng([noise_seed, LABEL_NOISE_KEY])``.
+
+    Returns
+    -------
+    y : ndarray of shape (N,) of int
+        Labels for all rows; index with ``keep``.
+    keep : ndarray of shape (N,) of bool
+        Rows surviving ``margin``.
+    info : dict
+        ``threshold`` (F-scale boundary). Off the default rule also ``label_model``
+        (parameters and Bayes diagnostics on the kept rows, for the metadata) and
+        ``arrays`` (``z``, ``e`` when ``h2 < 1``, and ``posterior``, on the kept rows).
+
+    Raises
+    ------
+    ValueError
+        If the target used for standardisation is constant, no row survives ``margin``,
+        or the surviving rows carry a single label.
+
+    Notes
+    -----
+    ``h2 = 1, prevalence = 0.5`` with no reference is exactly :func:`threshold`, the
+    original ``1[F > median(F)]`` rule. The result is byte-identical, and nothing new is
+    written to the metadata.
+    """
+    from scipy.optimize import brentq
+    from scipy.special import ndtr
+
+    F = np.asarray(F, float)
+    if F_ref is None and h2 == 1.0 and prevalence == 0.5:
+        thr, keep = threshold(F, margin)
+        return (F > thr).astype(int), keep, {"threshold": thr}
+    base = F if F_ref is None else np.asarray(F_ref, float)
+    mu, sd = float(base.mean()), float(base.std())
+    if not sd > 0:
+        raise ValueError(
+            f"the {'reference' if F_ref is not None else 'sampled'} target is constant "
+            f"({mu:g}), so it cannot be standardised into a liability. Generate more rows."
+        )
+    z = (F - mu) / sd
+    if h2 == 1.0:
+        thr = float(np.quantile(base, 1.0 - prevalence))
+        t = (thr - mu) / sd
+        y = (F > thr).astype(int)
+        eps = None
+        post = y.astype(float)
+    else:
+        a, b = np.sqrt(h2), np.sqrt(1.0 - h2)
+        eps = np.random.default_rng([int(noise_seed), LABEL_NOISE_KEY]).standard_normal(len(F))
+        if F_ref is None:
+            t = float(np.quantile(a * z + b * eps, 1.0 - prevalence))
+        else:
+            # Population threshold: mean_ref P(L > t | z_ref) = prevalence. The left side
+            # falls monotonically from 1 to 0 across the bracket, so the root is unique.
+            zr = a * (base - mu) / sd
+            t = float(brentq(lambda s: float(np.mean(ndtr((zr - s) / b))) - prevalence,
+                             zr.min() - 10 * b, zr.max() + 10 * b, xtol=1e-12))
+        y = (a * z + b * eps > t).astype(int)
+        thr = mu + sd * t / a
+        post = ndtr((a * z - t) / b)
+    keep = np.abs(F - thr) >= margin
+    if not keep.any():
+        raise ValueError(
+            f"margin={margin:g} removed all {len(F)} rows: every target lies within it of "
+            f"the threshold {thr:g} (targets span {float(F.min()):g} to {float(F.max()):g})."
+        )
+    yk, pk = y[keep], post[keep]
+    if yk.all() or not yk.any():
+        raise ValueError(
+            f"the {int(keep.sum())} rows kept all carry label {int(yk[0])} at h2={h2:g}, "
+            f"prevalence={prevalence:g}: too few rows for that prevalence. Generate more rows "
+            f"or move prevalence towards 0.5."
+        )
+    clean = (F[keep] > thr).astype(int)          # the noise-free rule at the same boundary
+    label_model = {
+        "kind": "liability_threshold",
+        "rule": LIABILITY_RULE,
+        "h2": float(h2),
+        "prevalence": float(prevalence),
+        "threshold_from": "sample" if F_ref is None else "reference",
+        "n_reference": None if F_ref is None else int(len(base)),
+        "mu": mu,
+        "sd": sd,
+        "t": float(t),
+        "noise_seed": None if eps is None else int(noise_seed),
+        "diagnostics": {
+            # On the rows written, so they compare directly with a model's test score.
+            "bayes_auc": _rank_auc(yk, pk),
+            # BA-optimal rule: predict 1 where p* exceeds the prevalence.
+            "bayes_balanced_accuracy": float(
+                0.5 * (np.mean(pk[yk == 1] > prevalence) + np.mean(pk[yk == 0] <= prevalence))),
+            "label_noise_rate": float(np.mean(yk != clean)),
+        },
+    }
+    arrays = {"z": z[keep], "posterior": pk}
+    if eps is not None:
+        arrays["e"] = eps[keep]
+    return y, keep, {"threshold": thr, "label_model": label_model, "arrays": arrays}
+
+
+def apply_label_model(meta, info):
+    """Record a non-default label model in ``meta``; leave the default's metadata untouched.
+
+    Adds ``label_model`` and rewrites a string ``label_rule`` that names the median, which
+    no longer describes the label. Returns ``meta`` for chaining.
+    """
+    if "label_model" not in info:
+        return meta
+    rule = meta.get("label_rule")
+    if isinstance(rule, str):
+        meta["label_rule"] = rule.replace("> median", "> t, see label_model")
+    meta["label_model"] = info["label_model"]
+    return meta
+
+
+def write_dataset(save_path, name, X, xcols, y, F, meta, phi=None, phicols=None,
+                  label_arrays=None):
     """Write one dataset in the layout QProfiler reads.
 
     Parameters
@@ -886,6 +1164,10 @@ def write_dataset(save_path, name, X, xcols, y, F, meta, phi=None, phicols=None)
         Features for ``phi_view``; omitted for families with a single view.
     phicols : list of str, optional
         Column names for ``phi``.
+    label_arrays : dict of ndarray, optional
+        Per-row label-model arrays (``z``, ``e``, ``posterior``) from
+        :func:`liability_labels`, written to ``meta/<name>_label.npz``. Omitted for
+        the default rule, which has none.
 
     Returns
     -------
@@ -904,6 +1186,8 @@ def write_dataset(save_path, name, X, xcols, y, F, meta, phi=None, phicols=None)
         dp["label"] = y
         dp.to_csv(os.path.join(save_path, "phi_view", f"{name}.csv"), index=False)
     np.save(os.path.join(save_path, "meta", f"{name}_F.npy"), np.asarray(F, float))
+    if label_arrays is not None:
+        np.savez(os.path.join(save_path, "meta", f"{name}_label.npz"), **label_arrays)
     meta = dict(meta, n_rows=int(len(y)), class_balance=float(y.mean()))
     with open(os.path.join(save_path, "meta", f"{name}.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2, default=float)

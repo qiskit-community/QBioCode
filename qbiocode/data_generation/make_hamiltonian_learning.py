@@ -29,17 +29,22 @@ import itertools
 import numpy as np
 
 from .quantum_core import (
+    N_REFERENCE,
     Pauli,
+    apply_label_model,
     as_float_list,
     as_list,
     blas_limit,
+    check_label_model,
     ensure_unique_names,
     expvals,
     ising_terms,
+    label_suffix,
+    liability_labels,
     pauli_sum,
+    reference_rng,
     reject_name_for_sweep,
     shot_noise,
-    threshold,
     write_dataset,
 )
 
@@ -56,7 +61,9 @@ def _hamiltonian_learning_name(n, longitudinal_field, shots, seed):
 
 
 def _hamiltonian_learning_dataset(save_path, name, n, n_rows, times, longitudinal_field,
-                                  J_range, h_range, margin, shots, seed, blas_threads):
+                                  J_range, h_range, margin, shots, seed, blas_threads,
+                                  h2=1.0, prevalence=0.5, threshold_from="sample",
+                                  n_reference=N_REFERENCE, label_seed=None):
     """Build and write one Hamiltonian-learning dataset."""
     rng = np.random.default_rng(seed)
     with blas_limit(n, blas_threads):
@@ -77,14 +84,22 @@ def _hamiltonian_learning_dataset(save_path, name, n, n_rows, times, longitudina
             feats.append(np.concatenate(row))
             F.append(J.mean() - h.mean())
         feats, F = np.array(feats), np.array(F)
-        thr, keep = threshold(F, margin)
-        y = (F > thr).astype(int)
+        F_ref = None
+        if threshold_from == "reference":
+            # The target is a closed form of the couplings, so no physics is needed.
+            ref = reference_rng()
+            F_ref = (ref.uniform(J_range[0], J_range[1], (n_reference, n - 1)).mean(1)
+                     - ref.uniform(h_range[0], h_range[1], (n_reference, n)).mean(1))
+        y, keep, lab = liability_labels(F, margin, h2, prevalence, F_ref,
+                                        noise_seed=seed if label_seed is None else label_seed)
+        thr = lab["threshold"]
         cols = [f"{p.label}_t{t:g}" for t in times for p in obs]
         meta = dict(family="hl", n=n, g=longitudinal_field, times=times,
                     label_rule="1[mean(J) - mean(h) > median]",
                     threshold=thr, margin=margin, shots=shots, seed=seed)
+        apply_label_model(meta, lab)
         return write_dataset(save_path, name, shot_noise(feats, shots, rng)[keep], cols,
-                             y[keep], F[keep], meta)
+                             y[keep], F[keep], meta, label_arrays=lab.get("arrays"))
 
 
 def generate_hamiltonian_learning_datasets(
@@ -100,14 +115,19 @@ def generate_hamiltonian_learning_datasets(
     name=None,
     random_state=0,
     blas_threads=1,
+    h2=1.0,
+    prevalence=0.5,
+    threshold_from="sample",
+    n_reference=N_REFERENCE,
+    label_seed=None,
 ):
     """
     Generate Hamiltonian-learning-as-classification datasets.
 
-    Sweeps the Cartesian product of ``n_qubits``, ``n_samples``, ``shots`` and
-    ``random_state``, writing one dataset per combination. ``times`` is *not*
-    swept: all requested times become feature blocks of the same dataset, since a
-    measurement record at several times is one record.
+    Sweeps the Cartesian product of ``n_qubits``, ``n_samples``, ``shots``,
+    ``random_state``, ``h2`` and ``prevalence``, writing one dataset per combination.
+    ``times`` is *not* swept: all requested times become feature blocks of the same
+    dataset, since a measurement record at several times is one record.
 
     Parameters
     ----------
@@ -143,6 +163,23 @@ def generate_hamiltonian_learning_datasets(
     blas_threads : int or None, default=1
         BLAS threads for the diagonalisation loop. Pass ``None`` to leave
         threading untouched.
+    h2 : float or list of float, default=1.0
+        Share of the label's liability that comes from ``mean(J) - mean(h)``; the rest
+        is Gaussian noise. ``1`` is the noise-free label. Swept; off 1 it adds
+        ``_h2-<value>`` to the name. See
+        :func:`~qbiocode.data_generation.quantum_core.liability_labels`.
+    prevalence : float or list of float, default=0.5
+        Fraction of positives. Swept; off 0.5 it adds ``_pi-<value>``.
+    threshold_from : {'sample', 'reference'}, default='sample'
+        Set the threshold on the rows drawn, or on ``n_reference`` couplings from a
+        reference stream shared by every seed. The target is a closed form of the
+        couplings, so the reference costs nothing. ``'reference'`` adds ``_ref``.
+    n_reference : int, default=4096
+        Reference couplings for ``threshold_from='reference'``.
+    label_seed : int, optional
+        Seed of the label noise; ``None`` uses ``random_state``. Changing it redraws
+        the labels and leaves every feature unchanged. Adds ``_ls<seed>`` below
+        ``h2 = 1``.
 
     Returns
     -------
@@ -169,19 +206,23 @@ def generate_hamiltonian_learning_datasets(
     print("Generating Hamiltonian-learning datasets...")
     if save_path is None:
         save_path = "quantum_data"
+    rungs = check_label_model(h2, prevalence, threshold_from, n_reference, label_seed)
     configurations = list(itertools.product(
-        as_list(n_qubits), as_list(n_samples), as_list(shots), as_list(random_state)
+        as_list(n_qubits), as_list(n_samples), as_list(shots), as_list(random_state), rungs,
     ))
     reject_name_for_sweep(
-        name, len(configurations), ["n_qubits", "n_samples", "shots", "random_state"]
+        name, len(configurations),
+        ["n_qubits", "n_samples", "shots", "random_state", "h2", "prevalence"],
     )
-    names = [name or _hamiltonian_learning_name(n, float(longitudinal_field), sh, seed)
-             for n, _, sh, seed in configurations]
+    names = [name or (_hamiltonian_learning_name(n, float(longitudinal_field), sh, seed)
+                      + label_suffix(h, p, threshold_from, label_seed))
+             for n, _, sh, seed, (h, p) in configurations]
     ensure_unique_names(names, unnamed_knobs=["n_samples"])
     metas = []
-    for (n, n_rows, sh, seed), dataset_name in zip(configurations, names):
+    for (n, n_rows, sh, seed, (h, p)), dataset_name in zip(configurations, names):
         metas.append(_hamiltonian_learning_dataset(
             save_path, dataset_name, n, n_rows, as_float_list(times), float(longitudinal_field),
-            J_range, h_range, float(margin), sh, seed, blas_threads,
+            J_range, h_range, float(margin), sh, seed, blas_threads, h, p, threshold_from,
+            int(n_reference), label_seed,
         ))
     return metas
