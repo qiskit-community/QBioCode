@@ -1170,6 +1170,29 @@ DEFAULT_PROJECTION_SPACE = {
     "bandwidth": [0.0982, 0.3927, 1.0, 1.5708, 2.3562, 3.1416],
 }
 
+#: The --quantum-space heisenberg search: the Hamiltonian-evolution embedding of Huang et
+#: al. 2021 (E3) as qml-benchmarks' ProjectedQuantumKernel builds it
+#: (qbiocode.utils.qutils.heisenberg_feature_map): n features on an open chain of n + 1
+#: qubits, reps = Trotter steps over the reference grid [1, 3, 5]. Entanglement is the
+#: chain itself, so it is not a choice. Inputs are rescaled in-fold to [-pi/2, pi/2] (the
+#: reference's MinMaxScaler; HEISENBERG_INPUT_RANGE), and bandwidth then multiplies the
+#: evolution time: bandwidth = 3 t, so 1.0 is the reference default t = 1/3, and the
+#: powers of two 1/64 .. 2 cover the reference grid t in {0.01, 0.1, 1} up to t = 2/3 --
+#: at 48 features 2.0 is already ~50 rad per bond, far into the scrambling regime. 3 x 8
+#: = 24 configurations, under the 30-trial budget, so the tuner tries every one.
+#: Cost on aer_mps is small at any width: the bond dimension is at most 2**T (measured 2,
+#: 4, 8, 16, 32 at 49 qubits), 0.03-1.2 s per row single-threaded.
+HEISENBERG_SPACE = {
+    "encoding": ["heisenberg"],
+    "reps": [1, 3, 5],
+    "entanglement": ["linear"],
+    "bandwidth": [0.015625, 0.03125, 0.0625, 0.125, 0.25, 0.5, 1.0, 2.0],
+}
+#: [lo, hi] the heisenberg arms' inputs are MinMax-scaled to, fitted on each stage's
+#: training rows (compute_qpl/compute_pqk input_range). +-pi/2, as the reference.
+HEISENBERG_INPUT_RANGE = (-1.5707963267948966, 1.5707963267948966)
+QUANTUM_SPACES = ("default", "wide", "heisenberg")
+
 #: What a projection may measure. 'rdm1' is the shipped 3n single-qubit pool; the
 #: rdm2 options need projection_backend, which these jobs then set.
 MEASUREMENTS = ("rdm1", "rdm2_nn", "rdm2")
@@ -1210,9 +1233,12 @@ def _drop_top_level_key(body, key):
 TABPFN_MAX_FEATURES = 500
 
 
-def projection_width(qubits, measurement):
-    """Columns a pqk/qpl projection has: 3n for rdm1, plus 9 per measured pair for rdm2."""
-    n = int(qubits)
+def projection_width(qubits, measurement, quantum_space=None):
+    """Columns a pqk/qpl projection has: 3n for rdm1, plus 9 per measured pair for rdm2.
+
+    ``qubits`` is the feature count; the heisenberg space runs on one qubit more.
+    """
+    n = int(qubits) + (1 if quantum_space == "heisenberg" else 0)
     if measurement == "rdm2":
         return 3 * n + 9 * n * (n - 1) // 2
     if measurement == "rdm2_nn":
@@ -1221,13 +1247,67 @@ def projection_width(qubits, measurement):
 
 
 #: Projection backends a manifest run may name for pqk/qpl (--projection-backend).
-#: qbiocode.utils.projection.SUPPORTED_BACKENDS has more; these are the two this
-#: experiment uses, and 'aer_mps' is the one that reaches 24 qubits.
-PROJECTION_BACKENDS = ("statevector", "aer_mps")
+#: qbiocode.utils.projection.SUPPORTED_BACKENDS has more; these are the ones this
+#: experiment uses. 'aer_mps' is the one that reaches 24 qubits; 'fourier' is the
+#: CLASSICAL control -- the same angles, widths and heads, with no circuit
+#: (qbiocode.utils.projection.FourierFeatureProjector).
+PROJECTION_BACKENDS = ("statevector", "aer_mps", "fourier")
+
+#: A 'fourier' job's search space. Encoding, reps and entanglement do not exist for a
+#: classical Fourier map, so searching them would only re-score identical features; the
+#: one knob is bandwidth, over the wide space's eight values so the control sees the
+#: same input scales the quantum arm did.
+FOURIER_SPACE = {
+    "encoding": ["Z"],
+    "reps": [1],
+    "entanglement": ["linear"],
+    "bandwidth": list(WIDE_QUANTUM_SPACE["bandwidth"]),
+}
+
+
+def parse_qpl_head_args(text):
+    """``--qpl-head-args``: a JSON object ``{head: {setting: value or [candidates]}}``.
+
+    None for no flag. Checked here so a typo fails at generation, not in 400 jobs.
+    """
+    import json
+
+    if text is None:
+        return None
+    try:
+        blocks = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--qpl-head-args is not valid JSON: {exc}") from exc
+    if not isinstance(blocks, dict) or not all(isinstance(v, dict) for v in blocks.values()):
+        raise ValueError("--qpl-head-args must be a JSON object of objects, as in "
+                         '{"tabpfn": {"balance_probabilities": [true, false]}}')
+    known = ("rf", "mlp", "svc", "lr", "xgb", "catboost", "tabpfn")
+    unknown = sorted(set(blocks) - set(known))
+    if unknown:
+        raise ValueError(f"--qpl-head-args names unknown head(s) {unknown}; heads: {known}")
+    return blocks
+
+
+def parse_input_range(text):
+    """``--input-range LO,HI``: the pair the projection arms' inputs are rescaled to.
+
+    None for no flag. Checked here so a typo fails at generation, not in 400 jobs.
+    """
+    if text is None:
+        return None
+    parts = [p.strip() for p in text.split(",")]
+    try:
+        lo, hi = (float(p) for p in parts)
+    except ValueError:
+        raise ValueError(f"--input-range {text!r}: give two numbers LO,HI, e.g. 0,1") from None
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        raise ValueError(f"--input-range {text!r}: need finite LO < HI")
+    return (lo, hi)
 
 
 def quantum_variant_block(arms, *, quantum_space="default", measurement=None,
-                          qpl_heads=None, qubits=None, projection_backend=None):
+                          qpl_heads=None, qubits=None, projection_backend=None,
+                          qpl_head_args=None, entanglement=None, input_range=None):
     """YAML a job appends to configure its projection arms, or "" when nothing changes.
 
     Empty for a run that sets none of these options and runs no qpl, so its configs stay
@@ -1237,7 +1317,9 @@ def quantum_variant_block(arms, *, quantum_space="default", measurement=None,
 
     Args:
         arms (iterable): the job's quantum arms.
-        quantum_space (str): 'default' (the template's values) or 'wide'.
+        quantum_space (str): 'default' (the template's values), 'wide', or 'heisenberg'
+            (HEISENBERG_SPACE; needs projection_backend 'statevector' or 'aer_mps', and
+            takes no --entanglement).
         measurement (str or None): fix the projection's measurement (rdm1, rdm2_nn,
             rdm2). Fixed rather than searched, one run per value, so "does the 2-RDM
             help" is a paired comparison on identical splits. None leaves it at the
@@ -1247,22 +1329,113 @@ def quantum_variant_block(arms, *, quantum_space="default", measurement=None,
             measurement. None keeps the old rule: rdm1 on the estimator path, the 2-RDM
             on the statevector. 'aer_mps' also removes 'full' from the entanglement
             search: an MPS cannot compress an all-to-all circuit, and at 16 qubits
-            'full' already costs 75x 'linear' (ENTANGLEMENT_BY_BACKEND).
+            'full' already costs 75x 'linear' (ENTANGLEMENT_BY_BACKEND). 'fourier'
+            replaces the circuit with classical Fourier features and searches only
+            bandwidth (FOURIER_SPACE), whatever --quantum-space says.
+        qpl_head_args (dict or None): qpl's per-head settings, written as
+            qpl_args.classical_models_args -- e.g. {'tabpfn': {'balance_probabilities':
+            [True, False]}}, which compute_qpl searches on the head's own folds.
+        entanglement (list or None): restrict the entanglement search to these values, a
+            subset of the space's own (after aer_mps drops 'full'). For wide MPS runs:
+            'circular' wraps a gate from the last qubit to the first, which an MPS can
+            only apply by swapping across the chain. At 48 qubits about 10% of the
+            P/ZZ-circular trials ran past 3 h, against at most 0.3% elsewhere, and those
+            2.3% of trials took 68% of all QPL hours. It must keep 'pairwise', the
+            arms' default (trial 0): a default outside the choices is ADDED back to
+            them by the tuner. None leaves the space as it was.
+        input_range (tuple or None): ``(lo, hi)`` written into pqk_args and qpl_args:
+            every stage MinMax-scales the arm's inputs to [lo, hi] on its own training
+            rows before bandwidth multiplies them (compute_qpl/compute_pqk input_range).
+            Fixed, never searched. For the Pauli maps, (0, 1) puts embedded (PCA/UMAP)
+            coordinates on the scale the bandwidth grid assumes. Refused for
+            'heisenberg', which fixes its own (HEISENBERG_INPUT_RANGE). None writes
+            nothing, so a run without the flag is byte-identical to one before it.
+            On its own it does NOT make the block non-empty: a default-space pqk job
+            keeps the template's search (continuous log bandwidth pi/32 .. 2 pi, not
+            DEFAULT_PROJECTION_SPACE's grid), and build_manifest_job adds the key to
+            the template's pqk_args instead (_template_input_range).
     """
     proj = [a for a in arms if a in PROJECTION_ARMS]
     if not proj or (quantum_space == "default" and measurement is None
                     and qpl_heads is None and projection_backend is None
-                    and "qpl" not in proj):
+                    and entanglement is None and "qpl" not in proj):
         return ""
-    base = dict(WIDE_QUANTUM_SPACE if quantum_space == "wide" else DEFAULT_PROJECTION_SPACE)
+    heisenberg = quantum_space == "heisenberg"
+    if input_range is not None:
+        input_range = tuple(float(v) for v in input_range)
+        if len(input_range) != 2 or not input_range[0] < input_range[1]:
+            raise ValueError(f"input_range {input_range}: need (lo, hi) with lo < hi")
+        if heisenberg:
+            raise ValueError("--input-range does not apply to --quantum-space heisenberg, "
+                             "which fixes its inputs to [-pi/2, pi/2]; drop it")
+    if heisenberg:
+        if projection_backend not in ("statevector", "aer_mps"):
+            raise ValueError("--quantum-space heisenberg runs n features on n + 1 qubits, "
+                             "which only the local projectors build: give "
+                             "--projection-backend aer_mps (or statevector, small n)")
+        if entanglement is not None:
+            raise ValueError("--entanglement has no meaning for --quantum-space heisenberg, "
+                             "whose chain is the Hamiltonian; drop it")
+    base = dict(WIDE_QUANTUM_SPACE if quantum_space == "wide" else
+                HEISENBERG_SPACE if heisenberg else DEFAULT_PROJECTION_SPACE)
     if projection_backend == "aer_mps":
         base["entanglement"] = [e for e in base["entanglement"] if e != "full"]
+    fourier = projection_backend == "fourier"
+    if entanglement is not None:
+        if fourier:
+            raise ValueError("--entanglement has no meaning on the 'fourier' backend, "
+                             "which searches only bandwidth; drop it")
+        outside = [e for e in entanglement if e not in base["entanglement"]]
+        if outside or not entanglement:
+            raise ValueError(f"--entanglement {','.join(entanglement)}: the values must be "
+                             f"a non-empty subset of this search's "
+                             f"{base['entanglement']}")
+        if "pairwise" not in entanglement:
+            raise ValueError("--entanglement must keep 'pairwise', the pqk/qpl default "
+                             "(trial 0); a default outside the choices is added back to "
+                             "them by the tuner")
+        base["entanglement"] = [e for e in base["entanglement"] if e in entanglement]
+    if fourier:
+        base = {k: list(v) for k, v in FOURIER_SPACE.items()}
+    # The arms' defaults (trial 0) must lie inside the space: see the measurement note
+    # below -- a default outside the choices is ADDED to them.
+    # heisenberg's trial 0 is the reference default: T = 5 at bandwidth 1 (t = 1/3).
+    default_map = ("'encoding': Z, 'entanglement': 'linear', 'primitive': 'estimator', "
+                   "'reps': 1" if fourier else
+                   "'encoding': heisenberg, 'entanglement': 'linear', 'primitive': "
+                   f"'estimator', 'reps': 5, 'input_range': {list(HEISENBERG_INPUT_RANGE)}"
+                   if heisenberg else
+                   "'encoding': ZZ, 'entanglement': 'pairwise', 'primitive': 'estimator', "
+                   "'reps': 4")
+    if input_range is not None:
+        default_map += f", 'input_range': {list(input_range)}"
     out = ["",
            "# ---------------------------------------------------------------------------",
            "# Projection arms, as this run configured them: --quantum-space "
-           f"{quantum_space}" + (f", --measurement {measurement}" if measurement else ""),
+           f"{quantum_space}" + (f", --measurement {measurement}" if measurement else "")
+           + (f", --entanglement {','.join(entanglement)}" if entanglement else ""),
            "# Appended after the template's quantum blocks, so these keys win.",
            "# ---------------------------------------------------------------------------"]
+    if fourier:
+        out += ["# --projection-backend fourier: the CLASSICAL CONTROL. No circuit is run. Each",
+                "# input becomes the angle the 'Z' feature map would apply, and each measured",
+                "# Pauli slot a Fourier feature of it (X cos, Y sin, Z cos 2x; two-body slots",
+                "# the products), so the heads see a matrix of the quantum arm's width.",
+                "# Only bandwidth is searched: nothing else exists for this map."]
+    if heisenberg:
+        out += ["# --quantum-space heisenberg: the Hamiltonian-evolution embedding (Huang et al.",
+                "# 2021, E3; qml-benchmarks' ProjectedQuantumKernel). n features drive an open",
+                "# chain of n + 1 qubits from a fixed random product state through reps",
+                "# Trotter steps of exp(-i tau x_j (XX+YY+ZZ)_{j,j+1} / 2), tau = n / (3 reps).",
+                "# The rdm1 projection is 3(n + 1) wide. input_range rescales the inputs to",
+                "# [-pi/2, pi/2] on each stage's training rows; bandwidth = 3 x the reference",
+                "# evolution time t. All 24 configurations are tried."]
+    if input_range is not None:
+        out += [f"# --input-range {input_range[0]:g},{input_range[1]:g}: pqk/qpl MinMax-scale "
+                f"their inputs to [{input_range[0]:g}, {input_range[1]:g}]",
+                "# on each stage's own training rows (no clipping) before bandwidth multiplies",
+                "# them -- so embedded (PCA/UMAP) coordinates reach the feature map on the",
+                "# scale the bandwidth grid assumes. Fixed in every trial and the refit."]
     if projection_backend:
         out += [f"# --projection-backend {projection_backend}: every measurement is projected",
                 "# by qbiocode.utils.projection" + (
@@ -1294,9 +1467,8 @@ def quantum_variant_block(arms, *, quantum_space="default", measurement=None,
         if measurement:
             space["measurement"] = [measurement]
         out.append(_space_yaml(arm, space).rstrip("\n"))
-    if "pqk" in proj and measurement:
-        out += ["pqk_args: {'encoding': ZZ, 'entanglement': 'pairwise', "
-                f"'primitive': 'estimator', 'reps': 4{fixed_m}}}"]
+    if "pqk" in proj and (measurement or fourier or heisenberg or input_range is not None):
+        out += [f"pqk_args: {{{default_map}{fixed_m}}}"]
     if "qpl" in proj:
         heads = list(qpl_heads or ("catboost", "tabpfn"))
         # A head the job cannot run is left OUT of the YAML rather than dropped at run
@@ -1304,19 +1476,25 @@ def quantum_variant_block(arms, *, quantum_space="default", measurement=None,
         # job writes fewer rows than its YAML names, status.py counts it partial for
         # ever, and every resubmission refits it. Leaving it out keeps the YAML, the
         # rows and the completeness count in agreement.
-        if (qubits is not None and "tabpfn" in heads
-                and projection_width(qubits, measurement) > TABPFN_MAX_FEATURES):
+        width = (projection_width(qubits, measurement, quantum_space)
+                 if qubits is not None else None)
+        if width is not None and "tabpfn" in heads and width > TABPFN_MAX_FEATURES:
             heads = [h for h in heads if h != "tabpfn"]
             out += [f"# tabpfn left out: {measurement or 'rdm1'} on {qubits} qubits is "
-                    f"{projection_width(qubits, measurement)} features, past its "
+                    f"{width} features, past its "
                     f"{TABPFN_MAX_FEATURES}-feature limit"]
             if not heads:
                 raise ValueError(f"qpl: no head can run on {qubits} qubits at "
                                  f"{measurement}; name a head with --qpl-heads")
+        head_args = {h: a for h, a in (qpl_head_args or {}).items() if h in heads}
+        extra = ([f"           'classical_models_args': {head_args!r},"] if head_args else [])
+        if head_args:
+            out += ["# --qpl-head-args: per-head settings. For tabpfn a list is searched on the",
+                    "# head's own folds (compute_qpl._split_tabpfn_settings)."]
         out += ["# qpl's downstream models, each its own results row (qpl_<model>). The",
                 "# projection is computed once per trial and shared by all of them.",
-                "qpl_args: {'encoding': ZZ, 'entanglement': 'pairwise', "
-                f"'primitive': 'estimator', 'reps': 4{fixed_m},",
+                f"qpl_args: {{{default_map}{fixed_m},",
+                *extra,
                 f"           'classical_models': [{', '.join(repr(h) for h in heads)}]}}"]
     return "\n".join(out) + "\n"
 
@@ -1406,7 +1584,8 @@ def build_manifest_job(idx, total, ds, emb, group, classical, quantum, iteration
                        embedding_cache, why, embed_above=EMBEDDING_MIN_FEATURES,
                        projection_backend=None,
                        n_features=None, quantum_space="default", measurement=None,
-                       qpl_heads=None):
+                       qpl_heads=None, qpl_head_args=None, entanglement=None,
+                       input_range=None):
     """(name, body) of one manifest-mode job: ``group`` of dataset ``ds`` (curated_dataset's
     dict) on embedding ``emb``, split ``iteration`` -- or, with lists for ``iteration``,
     ``repeat`` and ``fold``, on those splits in turn (--splits-per-job)."""
@@ -1427,7 +1606,9 @@ def build_manifest_job(idx, total, ds, emb, group, classical, quantum, iteration
     _, qubits, _ = backend_for(ds["feats"], embed_above)
     block = quantum_variant_block(quantum, quantum_space=quantum_space,
                                   measurement=measurement, qpl_heads=qpl_heads,
-                                  qubits=qubits, projection_backend=projection_backend)
+                                  qubits=qubits, projection_backend=projection_backend,
+                                  qpl_head_args=qpl_head_args, entanglement=entanglement,
+                                  input_range=input_range)
     if block:
         # REPLACE the template's entries for these keys rather than append after them.
         # A second gridsearch_pqk_args is legal YAML -- the later wins -- but qprofiler
@@ -1443,7 +1624,33 @@ def build_manifest_job(idx, total, ds, emb, group, classical, quantum, iteration
         keys = _top_level_keys(body)
         dupes = sorted({k for k in keys if keys.count(k) > 1})
         assert not dupes, f"{name}: duplicate top-level key(s) {dupes} -- OmegaConf refuses them"
+    if input_range is not None:
+        # qsvc always takes it from the template's qsvc_args (not a projection arm); pqk
+        # only when the block left the template's pqk_args in place (default space, no
+        # other option) -- otherwise the block's own pqk_args already carries it.
+        written = _top_level_keys(block) if block else []
+        for arm in ("pqk", "qsvc"):
+            if arm in quantum and f"{arm}_args" not in written:
+                body = _template_input_range(body, arm, input_range)
     return name, body
+
+
+def _template_input_range(body, arm, input_range):
+    """Add ``input_range`` to the template's ``<arm>_args``, its other values untouched.
+
+    For qsvc (not a projection arm, so never in quantum_variant_block) and for a pqk job
+    whose search the block leaves as the template's. Under split_mode: manifest an
+    unsearched <arm>_args key is fixed for every trial and the refit
+    (compute_fold.fold_fixed), which is how the rescale reaches the kernel.
+    """
+    key = f"\n{arm}_args: {{"
+    if body.count(key) != 1:
+        raise ValueError(f"template changed: expected one top-level {arm}_args mapping")
+    lo, hi = (float(v) for v in input_range)
+    note = (f"\n# --input-range {lo:g},{hi:g}: {arm} MinMax-scales its inputs to [{lo:g}, {hi:g}] on "
+            "each stage's own\n# training rows (no clipping) before bandwidth multiplies them.")
+    indent = " " * (len(key) - 1)
+    return body.replace(key, f"{note}{key}'input_range': {[lo, hi]},\n{indent}", 1)
 
 
 def curated_ids(datasets_root):
@@ -1513,6 +1720,24 @@ def main_manifest(ap, args):
                      if args.qpl_heads else None)
         if qpl_heads is not None and not qpl_heads:
             raise ValueError("--qpl-heads names no model")
+        qpl_head_args = parse_qpl_head_args(args.qpl_head_args)
+        entanglement = ([e.strip() for e in args.entanglement.split(",") if e.strip()]
+                        if args.entanglement is not None else None)
+        if entanglement is not None:
+            # Checked against a real space now, so a bad list fails at generation and not
+            # in 400 jobs; each job re-checks against its own space when it is built.
+            quantum_variant_block(["pqk"], quantum_space=args.quantum_space,
+                                  projection_backend=args.projection_backend,
+                                  entanglement=entanglement)
+        input_range = parse_input_range(args.input_range)
+        if input_range is not None:
+            quantum_variant_block(["pqk"], quantum_space=args.quantum_space,
+                                  projection_backend=args.projection_backend,
+                                  input_range=input_range)
+        emb_keep = ([e.strip() for e in args.embeddings.split(",") if e.strip()]
+                    if args.embeddings is not None else None)
+        if emb_keep is not None and (not emb_keep or set(emb_keep) - {"pca", "umap"}):
+            raise ValueError(f"--embeddings {args.embeddings!r}: name pca, umap or both")
         groups = model_groups(models)
         walls = parse_wall(args.wall, [g for g, _, _ in groups])
         per_job = parse_splits_per_job(args.splits_per_job, [g for g, _, _ in groups])
@@ -1607,7 +1832,10 @@ def main_manifest(ap, args):
         # The embedding rule is the default mode's, at --embed-above: backend_for on the width.
         backend, qubits, embeddings = backend_for(ds["feats"], args.embed_above)
         bk = "mps" if backend == "mps_simulator" else "sv"
-        for emb in ast.literal_eval(embeddings):
+        embs = ast.literal_eval(embeddings)
+        if emb_keep is not None and embs != ["none"]:
+            embs = [e for e in embs if e in emb_keep]
+        for emb in embs:
             for group, classical, quantum in groups:
                 for chunk in chunk_splits(its, per_job[group]):
                     reps = [manifest["splits"][i][0] for i in chunk]
@@ -1622,7 +1850,9 @@ def main_manifest(ap, args):
                         embedding_cache=cache, why=why, embed_above=args.embed_above,
                         n_features=args.n_features, quantum_space=args.quantum_space,
                         measurement=args.measurement, qpl_heads=qpl_heads,
-                        projection_backend=args.projection_backend)
+                        projection_backend=args.projection_backend,
+                        qpl_head_args=qpl_head_args, entanglement=entanglement,
+                        input_range=input_range)
                     path = os.path.join(ds_dir, f"{name}.yaml")
                     with open(path, "w") as fh:
                         fh.write(body)
@@ -1830,11 +2060,14 @@ def main():
                            "is embedded, so '5000 then PCA to 8' and 'top 16 genes "
                            "unembedded' are both reachable. The kept columns differ per "
                            "split and are recorded in the selected_features/ sidecar")
-    fold.add_argument("--quantum-space", choices=("default", "wide"), default="default",
+    fold.add_argument("--quantum-space", choices=QUANTUM_SPACES, default="default",
                       help="pqk/qpl search space. 'wide' searches encoding Z/ZZ/P, reps "
                            "1-6, entanglement linear/full/pairwise/circular and 8 "
                            "bandwidths pi/64..pi (480 configurations; see "
-                           "WIDE_QUANTUM_SPACE). Default leaves the template's")
+                           "WIDE_QUANTUM_SPACE). 'heisenberg' is the Hamiltonian-"
+                           "evolution embedding on n + 1 qubits, Trotter steps 1/3/5 x 8 "
+                           "bandwidths (HEISENBERG_SPACE; needs --projection-backend "
+                           "aer_mps or statevector). Default leaves the template's")
     fold.add_argument("--measurement", choices=MEASUREMENTS, default=None,
                       help="what pqk/qpl measure: rdm1 (3n single-qubit Paulis, the "
                            "shipped projection), rdm2_nn (+ the 9 correlators of each "
@@ -1844,6 +2077,28 @@ def main():
     fold.add_argument("--qpl-heads", default=None, metavar="M1,M2",
                       help="qpl's downstream models, comma-separated (default "
                            "catboost,tabpfn); each is its own results row qpl_<model>")
+    fold.add_argument("--qpl-head-args", default=None, metavar="JSON",
+                      help="qpl's per-head settings as JSON, written to "
+                           "qpl_args.classical_models_args, e.g. "
+                           "'{\"tabpfn\": {\"balance_probabilities\": [true, false]}}'. "
+                           "For tabpfn a list is searched on the head's own folds")
+    fold.add_argument("--entanglement", default=None, metavar="E1,E2",
+                      help="restrict the pqk/qpl entanglement search to these values, a "
+                           "subset of the space's own (aer_mps already drops 'full'), e.g. "
+                           "'linear,pairwise' to drop 'circular' on a wide MPS run, where "
+                           "its wrap-around gate dominated the cost at 48 qubits. Must keep "
+                           "'pairwise' (the default, trial 0). Omitted: unchanged")
+    fold.add_argument("--input-range", default=None, metavar="LO,HI",
+                      help="rescale the pqk/qpl inputs to [LO, HI] on each stage's training "
+                           "rows before bandwidth (written to pqk_args/qpl_args "
+                           "input_range), e.g. '0,1' so embedded PCA/UMAP coordinates "
+                           "match the [0, 1] scale the bandwidth grid assumes. Not for "
+                           "--quantum-space heisenberg (fixed at +-pi/2). Omitted: unchanged")
+    fold.add_argument("--embeddings", default=None, metavar="E1,E2",
+                      help="for datasets that are embedded, run only these of pca,umap "
+                           "(default both), e.g. 'pca' for a run whose plan leaves UMAP "
+                           "out. A dataset run at its raw width ('none') is unaffected. "
+                           "Omitted: unchanged")
     fold.add_argument("--splits", default=None,
                       help="global iterations: '1-5' (repeat 0), '1,6,11', 'all' "
                            "(default all)")
@@ -1854,7 +2109,8 @@ def main():
     manifest_only = ("split_dir", "datasets_root", "run_id", "n_trials", "wall", "datasets",
                      "datasets_file", "models", "splits", "qnn_readout", "splits_per_job",
                      "n_features", "measurement", "qpl_heads", "min_features",
-                     "projection_backend")
+                     "projection_backend", "qpl_head_args", "entanglement", "embeddings",
+                     "input_range")
     if args.split_mode == "manifest":
         # The reverse of the refusal below: internal-mode knobs mean nothing here, and a
         # silently ignored --n-trials-quantum or --budget-hours would be a wrong run.

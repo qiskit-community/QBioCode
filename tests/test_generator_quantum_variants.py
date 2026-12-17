@@ -336,6 +336,62 @@ class TestAerMpsProjection:
             "gridsearch_pqk_args"]["entanglement"]
 
 
+class TestEntanglementRestriction:
+    """--entanglement, for the 48-qubit histology run. 'circular' on MPS wraps a gate from
+    the last qubit to the first; at 48 qubits ~10% of P/ZZ-circular trials ran past 3 h and
+    2.3% of all trials took 68% of the QPL hours. The failures it pins: the list leaving
+    the arms' default (trial 0) outside the space, which the tuner silently adds back; a
+    value the space never had (e.g. 'full' on MPS) accepted; and the option changing
+    anything when it is not given."""
+
+    def test_it_restricts_both_projection_arms(self, gen):
+        y = _parse(gen.quantum_variant_block(["pqk", "qpl"], quantum_space="wide",
+                                             projection_backend="aer_mps",
+                                             entanglement=["linear", "pairwise"]))
+        for arm in ("pqk", "qpl"):
+            assert y[f"gridsearch_{arm}_args"]["entanglement"] == ["linear", "pairwise"]
+        assert y["qpl_args"]["entanglement"] == "pairwise"   # trial 0 stays inside
+
+    def test_the_space_order_is_kept(self, gen):
+        y = _parse(gen.quantum_variant_block(["qpl"], quantum_space="wide",
+                                             projection_backend="aer_mps",
+                                             entanglement=["pairwise", "linear"]))
+        assert y["gridsearch_qpl_args"]["entanglement"] == ["linear", "pairwise"]
+
+    def test_dropping_the_default_is_refused(self, gen):
+        with pytest.raises(ValueError, match="must keep 'pairwise'"):
+            gen.quantum_variant_block(["qpl"], quantum_space="wide",
+                                      projection_backend="aer_mps", entanglement=["linear"])
+
+    def test_a_value_outside_the_space_is_refused(self, gen):
+        with pytest.raises(ValueError, match="non-empty subset"):
+            gen.quantum_variant_block(["qpl"], quantum_space="wide",
+                                      projection_backend="aer_mps",
+                                      entanglement=["pairwise", "full"])
+
+    def test_it_is_refused_on_the_fourier_backend(self, gen):
+        with pytest.raises(ValueError, match="no meaning on the 'fourier' backend"):
+            gen.quantum_variant_block(["qpl"], projection_backend="fourier",
+                                      entanglement=["linear", "pairwise"])
+
+    def test_it_alone_is_enough_to_write_a_block(self, gen):
+        y = _parse(gen.quantum_variant_block(["pqk"], entanglement=["linear", "pairwise"]))
+        assert y["gridsearch_pqk_args"]["entanglement"] == ["linear", "pairwise"]
+
+    def test_without_it_nothing_changes(self, gen):
+        kw = dict(quantum_space="wide", projection_backend="aer_mps", measurement="rdm1")
+        assert (gen.quantum_variant_block(["pqk", "qpl"], **kw)
+                == gen.quantum_variant_block(["pqk", "qpl"], entanglement=None, **kw))
+        assert gen.quantum_variant_block(["pqk"]) == ""
+
+    def test_it_is_refused_outside_manifest_mode(self, tmp_path):
+        import subprocess
+        import sys
+        out = subprocess.run([sys.executable, str(GEN), "--entanglement", "linear,pairwise",
+                              "--config-dir", str(tmp_path)], capture_output=True, text=True)
+        assert out.returncode != 0 and "only apply with --split-mode manifest" in out.stderr
+
+
 class TestWideEmbedding:
     """--n-components 24 --embed-above 23 --min-features 14, through the real generator."""
 
@@ -410,3 +466,191 @@ class TestWideEmbedding:
         out = subprocess.run([sys.executable, str(GEN), "--n-components", "24",
                               "--config-dir", str(tmp_path)], capture_output=True, text=True)
         assert out.returncode != 0 and "only apply with --split-mode manifest" in out.stderr
+
+    def test_embeddings_pca_drops_umap_and_leaves_raw_width_alone(self, run):
+        """--embeddings pca: without it a PCA-only plan leaves UMAP configs on disk that
+        status.py counts as 'todo' for ever. A dataset at raw width must keep its job."""
+        root, _, generate = run
+        out = generate("--run-id", "pcaonly", "--n-components", "24", "--embed-above", "23",
+                       "--embeddings", "pca")
+        assert out.returncode == 0, out.stderr
+        names = {p.name for p in (root / "runs" / "pcaonly").glob("*/*.yaml")}
+        assert "pmlb__w30_pca_i01_qpl.yaml" in names
+        assert not any("_umap_" in n for n in names)
+        assert "pmlb__w18_none_i01_qpl.yaml" in names
+
+    def test_embeddings_names_only_pca_or_umap(self, run):
+        _, _, generate = run
+        out = generate("--run-id", "bademb", "--n-components", "24", "--embed-above", "23",
+                       "--embeddings", "tsne")
+        assert out.returncode != 0 and "name pca, umap or both" in out.stderr
+
+
+class TestHeisenbergSpace:
+    """--quantum-space heisenberg: the Hamiltonian-evolution embedding on n + 1 qubits.
+
+    Trial 0 must lie inside the space (a default outside the choices is ADDED to them, see
+    TestFixedMeasurementIsTheDefaultToo), the whole space must fit the 30-trial budget so
+    every configuration is tried, and the in-fold input rescale must reach the arm."""
+
+    def _block(self, gen, arms=("qpl",), **kw):
+        kw.setdefault("projection_backend", "aer_mps")
+        kw.setdefault("measurement", "rdm1")
+        return _parse(gen.quantum_variant_block(list(arms), quantum_space="heisenberg", **kw))
+
+    def test_the_space_and_its_default(self, gen):
+        cfg = self._block(gen)
+        space = cfg["gridsearch_qpl_args"]
+        assert space["encoding"] == ["heisenberg"] and space["entanglement"] == ["linear"]
+        assert space["reps"] == [1, 3, 5]
+        assert space["bandwidth"] == [2.0 ** k for k in range(-6, 2)]
+        assert len(space["reps"]) * len(space["bandwidth"]) == 24      # <= 30: all tried
+        default = cfg["qpl_args"]
+        assert default["encoding"] == "heisenberg" and default["entanglement"] == "linear"
+        assert default["reps"] in space["reps"]
+        assert default.get("bandwidth", 1.0) in space["bandwidth"]
+        assert default["input_range"] == pytest.approx([-1.5707963267948966,
+                                                        1.5707963267948966])
+        assert cfg["projection_backend"] == "aer_mps"
+
+    def test_pqk_gets_the_same_default(self, gen):
+        cfg = self._block(gen, arms=("pqk",))
+        assert cfg["pqk_args"]["encoding"] == "heisenberg"
+        assert cfg["pqk_args"]["reps"] == 5
+        assert cfg["pqk_args"]["input_range"] == pytest.approx([-1.5707963267948966,
+                                                                1.5707963267948966])
+
+    @pytest.mark.parametrize("backend", [None, "fourier"])
+    def test_it_needs_a_local_quantum_projector(self, gen, backend):
+        with pytest.raises(ValueError, match="n \\+ 1 qubits"):
+            gen.quantum_variant_block(["qpl"], quantum_space="heisenberg",
+                                      projection_backend=backend)
+
+    def test_entanglement_is_refused(self, gen):
+        with pytest.raises(ValueError, match="no meaning for --quantum-space heisenberg"):
+            gen.quantum_variant_block(["qpl"], quantum_space="heisenberg",
+                                      projection_backend="aer_mps",
+                                      entanglement=["linear", "pairwise"])
+
+    def test_the_width_counts_the_extra_qubit(self, gen):
+        assert gen.projection_width(48, "rdm1", "heisenberg") == 147
+        assert gen.projection_width(48, "rdm1") == 144
+        cfg = self._block(gen, qubits=48)
+        assert cfg["qpl_args"]["classical_models"] == ["catboost", "tabpfn"]
+        # rdm2_nn on 49 qubits is 3*49 + 9*48 = 579 > 500: tabpfn left out.
+        cfg = self._block(gen, qubits=48, measurement="rdm2_nn")
+        assert cfg["qpl_args"]["classical_models"] == ["catboost"]
+
+    def test_the_block_loads_through_omegaconf(self, gen):
+        from omegaconf import OmegaConf
+
+        text = gen.quantum_variant_block(["qpl"], quantum_space="heisenberg",
+                                         projection_backend="aer_mps", measurement="rdm1")
+        cfg = OmegaConf.create(text)
+        assert list(cfg.qpl_args.input_range) == pytest.approx([-1.5707963267948966,
+                                                                1.5707963267948966])
+        assert cfg.qpl_args.encoding == "heisenberg"
+
+
+class TestInputRange:
+    """--input-range LO,HI: the Pauli-map arms rescale their inputs in-fold to [LO, HI].
+
+    It must reach BOTH arms' defaults (pqk_args and qpl_args: fold_fixed carries an
+    unsearched <arm>_args key into every trial and the refit), stay out of the search
+    space, and leave a run without the flag byte-identical."""
+
+    def test_written_into_both_defaults_not_the_space(self, gen):
+        cfg = _parse(gen.quantum_variant_block(["pqk", "qpl"], quantum_space="wide",
+                                               measurement="rdm1", input_range=(0, 1)))
+        assert cfg["qpl_args"]["input_range"] == [0.0, 1.0]
+        assert cfg["pqk_args"]["input_range"] == [0.0, 1.0]
+        assert cfg["qpl_args"]["encoding"] == "ZZ" and cfg["qpl_args"]["reps"] == 4
+        for arm in ("pqk", "qpl"):
+            assert "input_range" not in cfg[f"gridsearch_{arm}_args"]
+        assert cfg["gridsearch_qpl_args"] == _parse(gen.quantum_variant_block(
+            ["qpl"], quantum_space="wide", measurement="rdm1"))["gridsearch_qpl_args"]
+
+    def test_alone_it_does_not_rewrite_the_search(self, gen):
+        # A default-space pqk job keeps the template's search (continuous log bandwidth),
+        # not DEFAULT_PROJECTION_SPACE's grid: build_manifest_job adds the key instead.
+        assert gen.quantum_variant_block(["pqk"], input_range=(0, 1)) == ""
+
+    def test_without_the_flag_nothing_changes(self, gen):
+        assert gen.quantum_variant_block(["pqk"]) == ""
+        a = gen.quantum_variant_block(["pqk", "qpl"], quantum_space="wide", measurement="rdm1")
+        b = gen.quantum_variant_block(["pqk", "qpl"], quantum_space="wide", measurement="rdm1",
+                                      input_range=None)
+        assert a == b and "input_range" not in a
+
+    def test_refused_for_heisenberg(self, gen):
+        with pytest.raises(ValueError, match="does not apply to --quantum-space heisenberg"):
+            gen.quantum_variant_block(["qpl"], quantum_space="heisenberg",
+                                      projection_backend="aer_mps", input_range=(0, 1))
+
+    @pytest.mark.parametrize("text, expected", [("0,1", (0.0, 1.0)), (" -1 , 1 ", (-1.0, 1.0)),
+                                                (None, None)])
+    def test_parse(self, gen, text, expected):
+        assert gen.parse_input_range(text) == expected
+
+    @pytest.mark.parametrize("text", ["1,0", "0", "0,1,2", "a,b", "0,inf", "1,1"])
+    def test_parse_refuses(self, gen, text):
+        with pytest.raises(ValueError, match="--input-range"):
+            gen.parse_input_range(text)
+
+    def test_the_block_loads_through_omegaconf(self, gen):
+        from omegaconf import OmegaConf
+
+        cfg = OmegaConf.create(gen.quantum_variant_block(
+            ["pqk", "qpl"], quantum_space="wide", measurement="rdm1", input_range=(0, 1)))
+        assert list(cfg.qpl_args.input_range) == [0.0, 1.0]
+        assert list(cfg.pqk_args.input_range) == [0.0, 1.0]
+
+
+class TestTemplateInputRange:
+    """--input-range reaches qsvc (not a projection arm) and a default-space pqk job (whose
+    search the block leaves alone) through the template's own <arm>_args: the template's
+    other values are kept, and the job still loads."""
+
+    TEMPLATE = ("x: 1\nqsvc_args: {'C': 0.01,\n            'pegasos': False,\n"
+                "            'encoding': ZZ,\n            'reps': 2,\n            }\ny: 2\n")
+
+    def test_added_and_the_rest_kept(self, gen):
+        out = gen._template_input_range(self.TEMPLATE, "qsvc", (0, 1))
+        cfg = yaml.safe_load(out)
+        assert cfg["qsvc_args"]["input_range"] == [0.0, 1.0]
+        assert cfg["qsvc_args"]["C"] == 0.01 and cfg["qsvc_args"]["reps"] == 2
+        assert cfg["x"] == 1 and cfg["y"] == 2
+        from omegaconf import OmegaConf
+        assert list(OmegaConf.create(out).qsvc_args.input_range) == [0.0, 1.0]
+
+    def test_refused_when_the_template_has_no_single_mapping(self, gen):
+        with pytest.raises(ValueError, match="qsvc_args"):
+            gen._template_input_range("x: 1\n", "qsvc", (0, 1))
+
+    @staticmethod
+    def _job(gen, tmp_path, group, quantum, **kw):
+        ds = {"id": "toy", "folder": str(tmp_path / "toy"), "csv": "toy.csv",
+              "rows": 200, "feats": 40}
+        _, body = gen.build_manifest_job(
+            1, 1, ds, "pca", group, [], quantum, 1, 0, 0, run_root=str(tmp_path / "runs"),
+            run_id="r", split_dir=str(tmp_path / "splits"), n_trials=30, qnn_readout="tune",
+            embedding_cache=str(tmp_path / "emb"), why="test", **kw)
+        return body
+
+    @pytest.mark.parametrize("arm", ["pqk", "qsvc"])
+    def test_default_space_job_differs_only_by_the_key(self, gen, tmp_path, arm):
+        from omegaconf import OmegaConf
+
+        plain = yaml.safe_load(self._job(gen, tmp_path, arm, [arm]))
+        text = self._job(gen, tmp_path, arm, [arm], input_range=(0, 1))
+        scaled = yaml.safe_load(text)
+        assert scaled[f"{arm}_args"].pop("input_range") == [0.0, 1.0]
+        assert scaled == plain                      # the search space included
+        assert isinstance(plain[f"gridsearch_{arm}_args"]["bandwidth"], dict)
+        assert list(OmegaConf.create(text)[f"{arm}_args"].input_range) == [0.0, 1.0]
+
+    def test_a_block_job_carries_it_once(self, gen, tmp_path):
+        text = self._job(gen, tmp_path, "pqk", ["pqk"], quantum_space="wide",
+                         measurement="rdm1", input_range=(0, 1))
+        assert text.count("\npqk_args: {") == 1
+        assert yaml.safe_load(text)["pqk_args"]["input_range"] == [0.0, 1.0]
