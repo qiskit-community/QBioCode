@@ -407,6 +407,9 @@ def compute_qelm(
             f"encoding must be one of {qutils.SUPPORTED_FEATURE_MAPS} "
             f"(case-sensitive); got {encoding!r}."
         )
+    # The observables and the reservoir below are sized by the feature count, so on an
+    # n + 1-qubit map the extra qubit would go unmeasured, or the reservoir not fit.
+    qutils.require_one_qubit_per_feature(encoding, "compute_qelm")
     if isinstance(entanglement, str) and entanglement not in qutils.SUPPORTED_ENTANGLEMENTS:
         raise ValueError(
             f"entanglement must be one of {qutils.SUPPORTED_ENTANGLEMENTS}; "

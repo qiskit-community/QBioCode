@@ -66,6 +66,7 @@ def compute_vqc(
     """
     beg_time = time.time()
     # choose a method for mapping your features onto the circuit
+    qutils.require_one_qubit_per_feature(encoding, "compute_vqc")
     feature_map, _ = qutils.get_feature_map(
         feature_map=encoding, feat_dimension=X_train.shape[1], reps=reps, entanglement=entanglement
     )

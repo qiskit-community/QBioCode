@@ -153,6 +153,7 @@ def compute_pqk(
     *,
     head_scoring=None,
     head_max_iter=None,
+    input_range=None,
 ):
     """
     This function generates quantum circuits, computes projections of the data onto these circuits,
@@ -206,6 +207,12 @@ def compute_pqk(
             fit -- one trial of an outer study -- not extra tuning budget.
         head_max_iter (int or None): libsvm iteration cap of the head's SVC fits. None
             (the default) is libsvm's -1, no cap.
+        input_range (sequence or None): ``[lo, hi]`` every feature is MinMax-scaled to
+            before ``bandwidth``, fitted on ``X_train`` and applied unchanged to
+            ``X_test``; keyword-only, None (the default) leaves the rows as they arrive.
+            See :func:`qbiocode.learning.compute_qpl.compute_qpl`. ``encoding=
+            'heisenberg'`` (n features on n + 1 qubits, ``3(n + 1)`` projected columns)
+            needs ``projection_backend`` and is meant to run at ``[-pi/2, pi/2]``.
 
     Returns:
         modeleval (pd.DataFrame): A DataFrame containing evaluation metrics and model parameters for all models.
@@ -248,6 +255,13 @@ def compute_pqk(
             f"positive integer; got {reps!r}."
         )
     data_map = _resolve_data_map(data_map)
+    input_range = qutils.resolve_input_range(input_range)
+    if encoding in qutils.EXTRA_QUBIT_FEATURE_MAPS and not args.get("projection_backend"):
+        raise ValueError(
+            f"encoding={encoding!r} puts n features on n + 1 qubits and needs "
+            f"projection_backend ('statevector' or 'aer_mps'): the default estimator path "
+            f"builds one qubit per feature."
+        )
     if primitive != "estimator":
         # PQK projects onto Pauli expectation values, which is an Estimator
         # measurement; the backend below is requested as "estimator"
@@ -292,12 +306,16 @@ def compute_pqk(
             f"samples vs {len(y_test)} test labels."
         )
     # Before the cache key, the projector and the feature map read the rows, so all of
-    # them see the scaled inputs. 1.0 returns the arrays unchanged.
+    # them see the scaled inputs: the in-fold rescale, fitted on X_train, then bandwidth.
+    # None and 1.0 return the arrays unchanged.
+    X_train, X_test = qutils.rescale_to_range(input_range, X_train, X_test)
     X_train, X_test = qutils.apply_bandwidth(bandwidth, X_train, X_test)
     # ------------------------------------------------------------------------
 
     beg_time = time.time()
     feat_dimension = X_train.shape[1]
+    # The circuit's width: feat_dimension, or feat_dimension + 1 for 'heisenberg'.
+    n_circuit_qubits = qutils.feature_map_width(encoding, feat_dimension)
 
     projection_dir = os.path.expanduser(args.get("pqk_projection_dir", "pqk_projections"))
     if not os.path.exists(projection_dir):
@@ -325,6 +343,8 @@ def compute_pqk(
     # only, so 1.0 keeps every existing key.
     if float(bandwidth) != 1.0:
         fingerprint_parts = fingerprint_parts + (f"bandwidth={float(bandwidth)!r}",)
+    if input_range is not None:
+        fingerprint_parts = fingerprint_parts + (f"input_range={input_range!r}",)
     _projection_backend = args.get("projection_backend")
     if _projection_backend:
         fingerprint_parts = fingerprint_parts + (_projection_backend,)
@@ -345,7 +365,7 @@ def compute_pqk(
             f"measurement must be one of {list(RDM_MEASUREMENTS)}; got {measurement!r}."
         )
     rdm_observables = (None if measurement == "rdm1" else
-                       qelm_observables(feat_dimension, RDM_MEASUREMENTS[measurement]))
+                       qelm_observables(n_circuit_qubits, RDM_MEASUREMENTS[measurement]))
     if rdm_observables is not None:
         if not args.get("projection_backend"):
             raise ValueError(
@@ -412,14 +432,14 @@ def compute_pqk(
         # Each row holds one expectation value per Pauli-X/Y/Z observable per qubit, so the
         # flattened width must be 3 * feat_dimension. A mismatch means the file was written by a
         # run with a different feature dimension and must not be silently reused.
-        expected_width = (3 * feat_dimension if rdm_observables is None
+        expected_width = (3 * n_circuit_qubits if rdm_observables is None
                           else len(rdm_observables))
         actual_width = int(np.prod(np.asarray(projections).shape[1:])) if len(projections) else 0
         if len(projections) and actual_width != expected_width:
             raise ValueError(
                 f"Projection file {path} has {actual_width} features per row, "
                 f"but the current feature map produces {expected_width} "
-                f"(measurement={measurement!r} on {feat_dimension} qubits). "
+                f"(measurement={measurement!r} on {n_circuit_qubits} qubits). "
                 "Remove this projection file or use a different pqk_projection_dir."
             )
 
@@ -707,6 +727,8 @@ def compute_pqk(
         hyperparameters["data_map"] = data_map
     if float(bandwidth) != 1.0:
         hyperparameters["bandwidth"] = bandwidth
+    if input_range is not None:
+        hyperparameters["input_range"] = list(input_range)
     # Likewise only when set, so internal-mode rows are unchanged.
     if head_scoring is not None:
         hyperparameters["head_scoring"] = head_scoring
@@ -815,6 +837,7 @@ def compute_pqk_opt(
     bandwidth=None,
     measurement=None,
     *,
+    input_range=None,
     n_trials=10,
     validation_split=0.25,
     validation=None,
@@ -883,6 +906,8 @@ def compute_pqk_opt(
             capped at ``FOLD_SVC_MAX_ITER`` libsvm iterations (``head_scoring``/
             ``head_max_iter`` of :func:`compute_pqk`); it is part of one trial's fit, not
             extra budget.
+        input_range (sequence or None): ``[lo, hi]`` the features are rescaled to, as in
+            :func:`compute_pqk`; fixed for every trial and the refit.
         default_params (dict or None): The arm's default config, enqueued as trial 0.
         reseed (callable or None): Resets the global RNGs; called by the tuner before
             every trial and before the refit.
@@ -904,10 +929,13 @@ def compute_pqk_opt(
         "measurement": measurement,
     }
 
-    fixed = {}
+    # input_range is fixed, never searched; under split_mode: manifest a pqk_args value
+    # also arrives through default_params (fold_fixed).
+    explicit = {} if input_range is None else {"input_range": input_range}
+    fixed = dict(explicit)
     if validation is not None:
         fixed = fold_fixed("pqk", candidates, default_params,
-                           function_param_names(compute_pqk))
+                           function_param_names(compute_pqk), explicit)
         # The head's hidden 40 x 5 search picks by the tuning metric, not accuracy, and
         # its libsvm fits are capped. Both are part of one trial's fit, not budget.
         # tuning_metric's plain name, so the trial log and parameter column stay plain.

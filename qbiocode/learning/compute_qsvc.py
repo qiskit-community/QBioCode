@@ -281,6 +281,8 @@ def compute_qsvc(
     verbose=False,
     local_optimizer="",
     bandwidth=1.0,
+    *,
+    input_range=None,
 ):
     """
     This function computes a quantum support vector classifier (QSVC) using the Qiskit Machine Learning library.
@@ -308,14 +310,22 @@ def compute_qsvc(
         bandwidth (float): Scale applied to the features before the feature map
             (:func:`qbiocode.utils.qutils.apply_bandwidth`), the quantum counterpart of an
             RBF kernel's gamma. Default 1.0, the unscaled map.
+        input_range (sequence or None): ``[lo, hi]`` every feature is MinMax-scaled to
+            before ``bandwidth``, fitted on ``X_train`` and applied unchanged to
+            ``X_test`` (:func:`qbiocode.utils.qutils.rescale_to_range`); keyword-only.
+            ``[0, 1]`` puts embedded (PCA/UMAP) coordinates on the scale the bandwidth
+            search assumes. None (the default) leaves the rows as they arrive.
 
     Returns:
         modeleval (dict): A dictionary containing the evaluation results, including accuracy, runtime, model parameters, and other relevant metrics.
     """
     beg_time = time.time()
+    input_range = qutils.resolve_input_range(input_range)
+    X_train, X_test = qutils.rescale_to_range(input_range, X_train, X_test)
     X_train, X_test = qutils.apply_bandwidth(bandwidth, X_train, X_test)
 
     # choose a method for mapping your features onto the circuit
+    qutils.require_one_qubit_per_feature(encoding, "compute_qsvc")
     feature_map, _ = qutils.get_feature_map(
         feature_map=encoding, feat_dimension=X_train.shape[1], reps=reps, entanglement=entanglement
     )
@@ -366,6 +376,8 @@ def compute_qsvc(
     # Only when not the default, so unscaled rows stay identical to earlier results.
     if float(bandwidth) != 1.0:
         hyperparameters["bandwidth"] = bandwidth
+    if input_range is not None:
+        hyperparameters["input_range"] = list(input_range)
     model_params = hyperparameters
     y_predicted = qsvc.predict(X_test)
     # `auc` is computed from these scores alone, never from y_predicted. Both kernel
@@ -419,6 +431,7 @@ def compute_qsvc_opt(
     validation=None,
     default_params=None,
     reseed=None,
+    input_range=None,
 ):
     """Tune QSVC's hyperparameters with Optuna, then run it at the best ones found.
 
@@ -470,6 +483,9 @@ def compute_qsvc_opt(
         default_params (dict or None): The arm's default config, enqueued as trial 0.
         reseed (callable or None): Resets the global RNGs; called by the tuner before
             every trial and before the refit.
+        input_range (sequence or None): Fixed for every trial and the refit, never
+            searched (see :func:`compute_qsvc`). Under ``split_mode: manifest`` a
+            ``qsvc_args`` value arrives through ``default_params`` as well.
 
     Returns:
         modeleval (dict): The evaluation of the model at the best hyperparameters found,
@@ -493,10 +509,11 @@ def compute_qsvc_opt(
         "bandwidth": bandwidth,
     }
 
-    fixed = {}
+    explicit = {} if input_range is None else {"input_range": input_range}
+    fixed = dict(explicit)
     if validation is not None:
         fixed = fold_fixed("qsvc", candidates, default_params,
-                           function_param_names(compute_qsvc))
+                           function_param_names(compute_qsvc), explicit)
     best_params = run_function_study(
         compute_qsvc,
         build_search_space("qsvc", candidates),

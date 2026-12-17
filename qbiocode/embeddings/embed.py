@@ -88,6 +88,7 @@ def pqk(
     data_map_func = qutils.unit_coefficient_data_map if data_map else None
 
     # choose a method for mapping your features onto the circuit
+    qutils.require_one_qubit_per_feature(encoding, "the quantum embedding")
     feature_map, _ = qutils.get_feature_map(
         feature_map=encoding,
         feat_dimension=X_train.shape[1],

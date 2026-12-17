@@ -294,6 +294,7 @@ class MPSFeatureMapProjector:
 
         from qbiocode.utils import qutils
 
+        qutils.require_one_qubit_per_feature(encoding, "the quimb MPS projector")
         feature_map, _ = qutils.get_feature_map(
             feature_map=encoding,
             feat_dimension=n_qubits,

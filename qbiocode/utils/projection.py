@@ -169,8 +169,11 @@ class StatevectorFeatureMapProjector:
     ``compute_qpl``/``compute_pqk``.
 
     Args:
-        n_qubits (int): number of features / qubits.
-        encoding (str): ``'Z'``, ``'ZZ'`` or ``'P'``, as
+        n_qubits (int): number of features -- also of qubits, except for an encoding in
+            :data:`qbiocode.utils.qutils.EXTRA_QUBIT_FEATURE_MAPS` ('heisenberg'), which
+            puts ``n`` features on ``n + 1`` qubits. ``self.n_qubits`` is always the
+            circuit's width and ``self.n_features`` the row length it takes.
+        encoding (str): ``'Z'``, ``'ZZ'``, ``'P'`` or ``'heisenberg'``, as
             :func:`qbiocode.utils.qutils.get_feature_map` accepts.
         reps (int): feature-map repetitions.
         entanglement (str): entanglement pattern.
@@ -192,15 +195,19 @@ class StatevectorFeatureMapProjector:
                  data_map_func=None, observables=None, extra_circuit=None):
         from qiskit.quantum_info import SparsePauliOp
 
-        self.n_qubits = int(n_qubits)
+        self.n_features = int(n_qubits)
         self.encoding = encoding
         self.reps = reps
         self.entanglement = entanglement
 
         self.circuit, _ = qutils.get_feature_map(
-            feature_map=encoding, feat_dimension=n_qubits, reps=reps,
+            feature_map=encoding, feat_dimension=self.n_features, reps=reps,
             entanglement=entanglement, data_map_func=data_map_func,
         )
+        # The circuit's width, read off the circuit: n for the Pauli maps, n + 1 for the
+        # Heisenberg chain. Observables, the row shape and the reservoir are all sized
+        # by it, so the extra qubit is measured like every other.
+        self.n_qubits = self.circuit.num_qubits
         # Appended to the PARAMETERISED circuit, once, so the per-row path still binds
         # only the data and the reservoir's own angles are never rebound.
         self.circuit = _compose_extra(self.circuit, extra_circuit, self.n_qubits)
@@ -272,6 +279,8 @@ class AerMPSFeatureMapProjector:
 
     #: A basis Aer executes directly and every gate of which quimb also understands.
     BASIS = ("u", "p", "h", "rz", "rx", "ry", "cx", "cz")
+    #: Added to BASIS for the Heisenberg chain only; native in Aer's MPS method.
+    HEISENBERG_GATES = ("rxx", "ryy", "rzz")
 
     def __init__(self, n_qubits, encoding="ZZ", reps=1, entanglement="linear",
                  max_bond=None, data_map_func=None, observables=None,
@@ -280,7 +289,7 @@ class AerMPSFeatureMapProjector:
         from qiskit.quantum_info import SparsePauliOp
         from qiskit_aer import AerSimulator
 
-        self.n_qubits = int(n_qubits)
+        self.n_features = int(n_qubits)
         self.encoding = encoding
         self.reps = reps
         self.entanglement = entanglement
@@ -292,17 +301,27 @@ class AerMPSFeatureMapProjector:
         self._sim = AerSimulator(**options)
 
         feature_map, _ = qutils.get_feature_map(
-            feature_map=encoding, feat_dimension=n_qubits, reps=reps,
+            feature_map=encoding, feat_dimension=self.n_features, reps=reps,
             entanglement=entanglement, data_map_func=data_map_func,
         )
+        # Width from the circuit, as in the statevector projector: n + 1 for 'heisenberg'.
+        self.n_qubits = feature_map.num_qubits
         self.observables, self._row_shape = resolve_observables(observables, self.n_qubits)
+        # The Heisenberg chain is kept in rxx/ryy/rzz, which Aer's MPS method executes
+        # natively: one two-qubit update per gate instead of the two CX each becomes in
+        # BASIS. Measured at 49 qubits, 1 thread: 0.065 s/row against 0.110 at T=3,
+        # identical values (and both within 2e-10 of a dense expm reference). The Pauli
+        # maps keep BASIS, so their templates -- and their numbers -- are unchanged.
+        basis = list(self.BASIS)
+        if encoding in qutils.EXTRA_QUBIT_FEATURE_MAPS:
+            basis += list(self.HEISENBERG_GATES)
         # Composed BEFORE the basis translation, so the reservoir is lowered into
         # Aer's basis along with the feature map -- the class docstring's second
         # ordering trap, for the same reason: transpiling it separately per row is not
         # simulation work.
         template = transpile(
             _compose_extra(feature_map, extra_circuit, self.n_qubits),
-            basis_gates=list(self.BASIS), optimization_level=0,
+            basis_gates=basis, optimization_level=0,
         )
         # Labels are positional, not the Pauli string: two observables can share a
         # string on different qubits ('ZZ' on (0,1) and on (1,2)), so keying the result
@@ -329,9 +348,9 @@ class AerMPSFeatureMapProjector:
 
     def project_row(self, x):
         x = np.asarray(x, dtype=float).ravel()
-        if x.size != self.n_qubits:
+        if x.size != self.n_features:
             raise ValueError(
-                f"x has {x.size} value(s) but this feature map takes {self.n_qubits}."
+                f"x has {x.size} value(s) but this feature map takes {self.n_features}."
             )
         result = self._sim.run(self.circuit.assign_parameters(x), shots=1).result()
         if not result.success:
@@ -502,9 +521,14 @@ def make_projector(n_qubits, encoding="ZZ", reps=1, entanglement="linear",
     """Build a projector, choosing the backend from measurements unless told otherwise.
 
     Args:
-        n_qubits (int): number of features / qubits.
-        encoding (str): ``'Z'``, ``'ZZ'`` or ``'P'``.
-        reps (int): feature-map repetitions.
+        n_qubits (int): number of features; also of qubits, except that
+            ``encoding='heisenberg'`` builds ``n_qubits + 1`` (its rows are then
+            ``(3, n_qubits + 1)``).
+        encoding (str): ``'Z'``, ``'ZZ'``, ``'P'`` or ``'heisenberg'``. The Heisenberg
+            chain runs on ``'statevector'`` and ``'aer_mps'`` only; ``"auto"`` gives it
+            ``'aer_mps'``, which is exact for it at any width (bond dimension at most
+            ``2**reps``: each Trotter step is a staircase of nearest-neighbour gates).
+        reps (int): feature-map repetitions (Trotter steps for 'heisenberg').
         entanglement (str): entanglement pattern.
         backend (str): ``"auto"`` (the default) defers to :func:`choose_backend`, or
             name one of :data:`SUPPORTED_BACKENDS` explicitly.
@@ -540,8 +564,16 @@ def make_projector(n_qubits, encoding="ZZ", reps=1, entanglement="linear",
         stays bounded and the routing holds; a caller passing some other circuit should
         name ``backend`` explicitly rather than trust ``"auto"``.
     """
+    heisenberg = encoding in qutils.EXTRA_QUBIT_FEATURE_MAPS
     if backend == "auto":
-        backend = choose_backend(n_qubits, entanglement=entanglement, reps=reps)
+        backend = ("aer_mps" if heisenberg
+                   else choose_backend(n_qubits, entanglement=entanglement, reps=reps))
+    if heisenberg and backend in ("quimb_mps", "quimb_permmps", "quimb_exact"):
+        raise ValueError(
+            f"encoding={encoding!r} runs on 'statevector' or 'aer_mps', not {backend!r}: "
+            f"the quimb projector builds one qubit per feature. 'aer_mps' is exact for it "
+            f"at any width."
+        )
     if backend not in SUPPORTED_BACKENDS:
         raise ValueError(
             f"Unsupported backend {backend!r}. Expected 'auto' or one of "

@@ -269,6 +269,7 @@ def compute_qpl(
     classical_models_args=None,
     head_scoring=None,
     head_max_iter=None,
+    input_range=None,
 ):
     """
     This function generates quantum circuits, computes projections of the data onto these circuits,
@@ -323,7 +324,10 @@ def compute_qpl(
         model (str): Model type, default is 'QPL'.
         data_key (str): Key for the dataset, default is ''.
         verbose (bool): If True, print additional information, default is False.
-        encoding (str): Encoding method for the quantum circuit, default is 'Z'.
+        encoding (str): Encoding method for the quantum circuit, default is 'Z'. One of
+            :data:`qbiocode.utils.qutils.SUPPORTED_FEATURE_MAPS`; 'P' is the same circuit
+            as 'ZZ', and 'heisenberg' is the Hamiltonian-evolution chain on n + 1 qubits
+            (see Notes).
         primitive (str): Primitive type to use, default is 'estimator'.
         entanglement (str): Entanglement strategy, default is 'linear'.
         reps (int): Number of repetitions for the feature map, default is 2.
@@ -379,6 +383,21 @@ def compute_qpl(
             outer study -- not extra tuning budget. The bare TabPFN head has no search.
         head_max_iter (int or None): libsvm iteration cap of the SVC head's fits. None
             (the default) is libsvm's -1, no cap. No other head reads it.
+        input_range (sequence or None): ``[lo, hi]`` to MinMax-scale every feature to
+            before ``bandwidth`` and the feature map, fitted on ``X_train`` -- the rows
+            this fit trains on, which under tuning are a trial's fit rows -- and applied
+            unchanged to ``X_test`` (:func:`qbiocode.utils.qutils.rescale_to_range`).
+            Keyword-only. None (the default) leaves the features as they arrive, which
+            is what every earlier run did, and leaves the cache key unchanged.
+            ``encoding='heisenberg'`` is meant to run at ``[-pi/2, pi/2]``, the inputs
+            of the reference implementation (see
+            :func:`qbiocode.utils.qutils.heisenberg_feature_map`); it is not imposed.
+
+    Notes:
+        ``encoding='heisenberg'`` builds ``n + 1`` qubits for ``n`` features, so its
+        ``rdm1`` projection is ``3(n + 1)`` wide and the 2-RDM pools are over ``n + 1``
+        qubits. It needs ``projection_backend`` ('statevector' or 'aer_mps'); the
+        estimator path below builds one qubit per feature and refuses it.
 
     Returns:
         modeleval (pd.DataFrame): A DataFrame containing evaluation metrics and model
@@ -401,11 +420,23 @@ def compute_qpl(
 
     # Checked before the projection directory is created, so a typo leaves no trace.
     data_map = _resolve_data_map(data_map)
-    # Before the cache key and the feature map read the rows. 1.0 returns them unchanged.
+    input_range = qutils.resolve_input_range(input_range)
+    if encoding in qutils.EXTRA_QUBIT_FEATURE_MAPS and not args.get("projection_backend"):
+        raise ValueError(
+            f"encoding={encoding!r} puts n features on n + 1 qubits and needs "
+            f"projection_backend ('statevector' or 'aer_mps'): the default estimator path "
+            f"builds one qubit per feature."
+        )
+    # Fitted on the rows this fit trains on, then bandwidth. Both before the cache key
+    # and the feature map read the rows; None and 1.0 return them unchanged.
+    X_train, X_test = qutils.rescale_to_range(input_range, X_train, X_test)
     X_train, X_test = qutils.apply_bandwidth(bandwidth, X_train, X_test)
 
     beg_time = time.time()
     feat_dimension = X_train.shape[1]
+    # The circuit's width: feat_dimension, or feat_dimension + 1 for 'heisenberg'. What
+    # the observables and the projection width are counted in.
+    n_circuit_qubits = qutils.feature_map_width(encoding, feat_dimension)
 
     # The projection cache used to be keyed on `data_key` alone, in a hardcoded
     # "qpl_projections" directory. Two consequences, both silent:
@@ -442,6 +473,10 @@ def compute_qpl(
         fingerprint_parts = fingerprint_parts + (f"data_map={data_map}",)
     if float(bandwidth) != 1.0:
         fingerprint_parts = fingerprint_parts + (f"bandwidth={float(bandwidth)!r}",)
+    # Only when set. The rows are rescaled before dataset_fingerprint reads them, so the
+    # key would differ anyway; naming it keeps the reason legible.
+    if input_range is not None:
+        fingerprint_parts = fingerprint_parts + (f"input_range={input_range!r}",)
     # The data itself, plus the two settings that change the numbers a projection holds
     # without changing the circuit. Without them the key names the feature map and the
     # dataset but never the rows, so a different fold of the same dataset, a regenerated
@@ -459,7 +494,7 @@ def compute_qpl(
             f"measurement must be one of {list(RDM_MEASUREMENTS)}; got {measurement!r}."
         )
     rdm_observables = (None if measurement == "rdm1" else
-                       qelm_observables(feat_dimension, RDM_MEASUREMENTS[measurement]))
+                       qelm_observables(n_circuit_qubits, RDM_MEASUREMENTS[measurement]))
     if rdm_observables is not None:
         if not args.get("projection_backend"):
             raise ValueError(
@@ -776,13 +811,13 @@ def compute_qpl(
     # naming neither the head nor the width. Dropped here, the same way as for too many
     # classes, unless the run waives the limit for tabpfn explicitly.
     if "tabpfn" in classical_models:
-        width = 3 * feat_dimension if rdm_observables is None else len(rdm_observables)
+        width = 3 * n_circuit_qubits if rdm_observables is None else len(rdm_observables)
         waived = bool(((classical_models_args or {}).get("tabpfn") or {})
                       .get("ignore_pretraining_limits", False))
         if width > TABPFN_MAX_FEATURES and not waived:
             warnings.warn(
                 f"TabPFN accepts at most {TABPFN_MAX_FEATURES} features but "
-                f"measurement={measurement!r} on {feat_dimension} qubits projects to "
+                f"measurement={measurement!r} on {n_circuit_qubits} qubits projects to "
                 f"{width}, so it will be skipped as a QPL head. To keep it, set "
                 f"classical_models_args: {{'tabpfn': {{'ignore_pretraining_limits': True}}}} "
                 f"-- which runs it on data wider than its checkpoint was trained on.\n"
@@ -879,6 +914,8 @@ def compute_qpl(
             hyperparameters["data_map"] = data_map
         if float(bandwidth) != 1.0:
             hyperparameters["bandwidth"] = bandwidth
+        if input_range is not None:
+            hyperparameters["input_range"] = list(input_range)
         # Likewise only when set, so internal-mode rows are unchanged.
         # A bare TabPFN head has no search, so no head metric is recorded for it; a
         # searched one selected on head_scoring like every other head.
@@ -1334,6 +1371,7 @@ def compute_qpl_opt(
     measurement=None,
     *,
     classical_models_args=None,
+    input_range=None,
     n_trials=10,
     validation_split=0.25,
     validation=None,
@@ -1402,6 +1440,11 @@ def compute_qpl_opt(
             levels this creates -- the outer Optuna study searches the *projection*,
             while each head's own ``RandomizedSearchCV`` searches that *downstream
             model*, once per trial.
+        input_range (sequence or None): ``[lo, hi]`` the features are rescaled to, as in
+            :func:`compute_qpl`. Fixed for every trial and the refit, never searched.
+            Under ``split_mode: manifest`` a ``qpl_args`` value reaches here through
+            ``default_params``; under the inner-holdout search only an explicit value
+            does, as for every other unsearched setting there.
         n_trials (int): Trial budget, default 10 -- an order of magnitude below the
             classical default because each trial is a quantum fit. Lowered
             automatically when the configured values describe fewer combinations.
@@ -1451,6 +1494,11 @@ def compute_qpl_opt(
     fixed = {"classical_models": classical_models}
     if classical_models_args is not None:
         fixed["classical_models_args"] = classical_models_args
+    # Not searched either: the scale the circuit sees is part of the pipeline every
+    # trial and the refit must share. Under split_mode: manifest it also arrives from
+    # qpl_args through default_params (fold_fixed), which is how a config sets it.
+    if input_range is not None:
+        fixed["input_range"] = input_range
     compute_fn = compute_qpl
     trial_frames = None
     if validation is not None:
@@ -1459,6 +1507,8 @@ def compute_qpl_opt(
         explicit = {} if classical_models is None else {"classical_models": classical_models}
         if classical_models_args is not None:
             explicit["classical_models_args"] = classical_models_args
+        if input_range is not None:
+            explicit["input_range"] = input_range
         fixed = fold_fixed("qpl", candidates, default_params,
                            function_param_names(compute_qpl), explicit)
         # Every searched head's hidden 40 x 5 RandomizedSearchCV picks by the tuning

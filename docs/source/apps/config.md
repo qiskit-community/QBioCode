@@ -820,6 +820,42 @@ is the unscaled map and leaves results and projection caches exactly as before; 
 value is recorded in the parameter column and keys its own projection cache. `vqc` and
 `qnn` do not take it.
 
+**Encodings.** `Z` is `ZFeatureMap` (a product state, no entangling gates) and `ZZ` is
+`ZZFeatureMap`. `P` is `PauliFeatureMap` with qiskit's default `paulis=['Z', 'ZZ']`, which
+is gate-for-gate the `ZZ` circuit, so results labelled `P` are `ZZ` results; the name is kept
+for existing configs and caches. `heisenberg` is the Hamiltonian-evolution embedding of
+Huang et al. 2021 (E3), built as qml-benchmarks' `ProjectedQuantumKernel` builds it
+(`qbiocode.utils.qutils.heisenberg_feature_map`): `n` features drive an open chain of
+**`n + 1` qubits** from a fixed random product state, through `reps` Trotter steps of
+`exp(-i tau x_j (XX + YY + ZZ)_{j,j+1} / 2)` with `tau = n / (3 reps)`. It is available to
+`pqk` and `qpl` only, needs `projection_backend` (`statevector`, or `aer_mps`, which is
+exact for it at any width: the bond dimension is at most `2**reps`), takes
+`entanglement: linear` only, and ignores `data_map`. Its `rdm1` projection is `3(n + 1)`
+wide. The reference feeds it inputs scaled to [-pi/2, pi/2]; set that with `input_range`
+in `pqk_args`/`qpl_args`:
+
+```yaml
+qpl_args: {'encoding': heisenberg, 'entanglement': 'linear', 'reps': 5,
+           'input_range': [-1.5707963267948966, 1.5707963267948966]}
+gridsearch_qpl_args: {'encoding': ['heisenberg'], 'reps': [1, 3, 5],
+                      'entanglement': ['linear'],
+                      'bandwidth': [0.015625, 0.03125, 0.0625, 0.125, 0.25, 0.5, 1.0, 2.0]}
+```
+
+`input_range` MinMax-scales every feature to `[lo, hi]` before `bandwidth`, fitted on the
+rows the fit trains on (a trial's fit rows while tuning, the training rows at the refit)
+and applied unchanged to the held-out rows. It is never searched. Unset (the default) the
+features reach the map as they arrive and the cache key is unchanged. Under
+`split_mode: manifest` the `<arm>_args` value is fixed for every trial and the refit.
+`bandwidth` then multiplies the reference's evolution time: `bandwidth = 3 t`, so 1.0 is its
+default `t = 1/3`. `generate_pilot_configs.py --quantum-space heisenberg` writes the block above.
+
+`input_range` works the same way for the Pauli maps (`Z`, `ZZ`, `P`). It matters for embedded
+inputs. The pipeline's MinMax scaling runs *before* PCA/UMAP, so an embedded column can span
+many units, while the bandwidth grid assumes `[0, 1]`. `'input_range': [0, 1]` puts the
+embedded coordinates back on that scale inside each fold.
+`generate_pilot_configs.py --input-range 0,1` writes it into `pqk_args` and `qpl_args`.
+
 ### QPL's downstream models
 
 QPL is the generalised PQK: the same quantum projection, then a *configurable* set of
