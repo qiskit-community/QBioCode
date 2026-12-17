@@ -54,8 +54,13 @@ from qbiocode.utils import qutils
 from qbiocode.utils.mps_backend import MPSFeatureMapProjector
 from qbiocode.utils.qelm_features import check_observables, default_observables
 
-#: Backend names accepted by :func:`make_projector`.
-SUPPORTED_BACKENDS = ("statevector", "aer_mps", "quimb_mps", "quimb_permmps", "quimb_exact")
+#: Backend names accepted by :func:`make_projector`. ``"fourier"`` is the one that is
+#: not a quantum simulator: see :class:`FourierFeatureProjector`.
+SUPPORTED_BACKENDS = ("statevector", "aer_mps", "quimb_mps", "quimb_permmps", "quimb_exact",
+                      "fourier")
+
+#: The classical control. Never chosen by :func:`choose_backend`, only by name.
+CLASSICAL_BACKENDS = frozenset({"fourier"})
 
 #: Entanglement patterns whose MPS bond dimension stays small -- single digits at
 #: ``reps=1``. ``reverse_linear`` is the same nearest-neighbour chain as ``linear`` in
@@ -391,6 +396,106 @@ def _project_matrix(projector, X, progress_every, n_jobs):
     return np.concatenate(blocks, axis=0)
 
 
+#: The per-angle basis :class:`FourierFeatureProjector` puts in each Pauli's slot.
+FOURIER_BASIS = {
+    "X": lambda theta: np.cos(theta),
+    "Y": lambda theta: np.sin(theta),
+    "Z": lambda theta: np.cos(2.0 * theta),
+}
+
+
+class FourierFeatureProjector:
+    """Classical Fourier features, with the shape and layout of a quantum projection.
+
+    The control for "do QPL's/PQK's quantum features carry anything a classical
+    periodic feature map does not?" It runs no circuit. Each input ``x_k`` becomes the
+    angle ``theta_k = 2 * phi(x_k)`` -- exactly the single-qubit rotation angle the
+    ``'Z'`` feature map applies to qubit ``k`` (``phi`` is ``data_map_func``, identity
+    when None; the pipelines' unit map makes ``theta_k = x_k``), after the same
+    bandwidth scaling the caller has already applied. Then, per qubit,
+
+    ====  ==================  =====================================================
+    slot  feature             the quantum value it stands in for
+    ====  ==================  =====================================================
+    X     ``cos(theta)``      ``<X>`` of a ``Z``-encoded qubit at reps=1: identical
+    Y     ``sin(theta)``      ``<Y>``: identical
+    Z     ``cos(2 theta)``    ``<Z>``, which is 0 there; the second harmonic instead
+    ====  ==================  =====================================================
+
+    and a multi-qubit observable ``(P1 P2 ..., (i, j, ...))`` is the PRODUCT of its
+    factors' features, ``f_P1(theta_i) * f_P2(theta_j) * ...`` -- the value a product
+    state would give. So ``measurement='rdm1'`` gives ``3n`` columns and ``'rdm2_nn'``
+    ``3n + 9(n-1)``, the same widths as the quantum arm, and a head fitted on either
+    sees a matrix of the same shape: the comparison isolates what the circuit adds.
+
+    For the ``'Z'`` encoding at reps=1 (a product state) the X and Y columns, and every
+    two-body column without a Z factor, equal the statevector projection to machine
+    precision -- which is both a test of this class and the reason it is the right
+    control: an unentangled feature map *is* a classical Fourier map.
+
+    ``encoding``, ``reps`` and ``entanglement`` have no meaning here and are not taken;
+    a run on this backend should search only ``bandwidth``.
+
+    Args:
+        n_qubits (int): number of features ("qubits", for the shared layout).
+        data_map_func (callable, optional): the feature map's data map, applied to a
+            one-element array as the 'Z' map does. None means identity.
+        observables (iterable or None): ``(pauli, qubits)`` specs, as for the quantum
+            projectors. None is the ``3n`` single-qubit pool, ``(3, n_qubits)`` rows.
+    """
+
+    def __init__(self, n_qubits, data_map_func=None, observables=None):
+        self.n_qubits = int(n_qubits)
+        self.data_map_func = data_map_func
+        self.observables, self._row_shape = resolve_observables(observables, self.n_qubits)
+        self._default_layout = observables is None
+
+    def _angles(self, X):
+        """``theta = 2 * phi(x)`` elementwise, ``phi`` the data map (identity if None)."""
+        X = np.asarray(X, dtype=float)
+        if X.ndim != 2:
+            raise ValueError(f"X must be 2-D (n_rows, n_features); got shape {X.shape}.")
+        if X.shape[1] != self.n_qubits:
+            raise ValueError(
+                f"X has {X.shape[1]} feature(s) but this projector is {self.n_qubits} wide."
+            )
+        if self.data_map_func is None:
+            return 2.0 * X
+        phi = np.vectorize(lambda v: float(self.data_map_func(np.array([v]))))
+        return 2.0 * phi(X)
+
+    def project(self, X, progress_every=None, n_jobs=1):
+        """``(n_rows, 3, n_qubits)`` for the default pool, ``(n_rows, n_obs)`` otherwise.
+
+        Vectorised and cheap, so ``progress_every`` and ``n_jobs`` are accepted for the
+        shared signature and ignored.
+        """
+        theta = self._angles(X)
+        basis = {p: f(theta) for p, f in FOURIER_BASIS.items()}   # each (n_rows, n)
+        if self._default_layout:
+            return np.stack([basis["X"], basis["Y"], basis["Z"]], axis=1)
+        cols = []
+        for pauli, qubits in self.observables:
+            col = np.ones(len(theta))
+            for p, q in zip(pauli, qubits):
+                if p != "I":
+                    col = col * basis[p][:, q]
+            cols.append(col)
+        return np.stack(cols, axis=1)
+
+    def project_row(self, x):
+        """One row, shaped as :meth:`project` shapes each of its rows."""
+        return self.project(np.asarray(x, dtype=float).reshape(1, -1))[0]
+
+    def fidelity_estimate(self):
+        """``None`` -- nothing is simulated, so nothing can be truncated."""
+        return None
+
+    def observed_max_bond(self):
+        """``None`` -- there is no state, hence no bond dimension."""
+        return None
+
+
 def make_projector(n_qubits, encoding="ZZ", reps=1, entanglement="linear",
                    backend="auto", max_bond=None, data_map_func=None,
                    observables=None, extra_circuit=None):
@@ -448,6 +553,31 @@ def make_projector(n_qubits, encoding="ZZ", reps=1, entanglement="linear",
     # no bond dimension at all. Silently dropping it would let a caller believe they had
     # requested an approximation and were measuring its cost, when they were measuring
     # the exact computation -- the same failure mode as a stale cache.
+    if backend == "fourier":
+        # The twin reproduces ONE circuit: the unentangled 'Z' map at reps=1 (entanglement
+        # is inert there, as it is for ZFeatureMap). Any other encoding or depth would be
+        # silently replaced by that circuit's features -- a control that claims to pair
+        # with a ZZ or reps-4 trial while computing something else.
+        if encoding != "Z" or reps != 1:
+            raise ValueError(
+                f"the 'fourier' backend reproduces only encoding='Z' at reps=1; got "
+                f"encoding={encoding!r}, reps={reps!r}. Restrict the search space to "
+                f"encoding ['Z'] and reps [1], or use a quantum backend."
+            )
+        if max_bond is not None:
+            raise ValueError(
+                f"max_bond={max_bond!r} caps an MPS bond dimension; the 'fourier' backend "
+                f"simulates no state and has none. Drop max_bond."
+            )
+        if extra_circuit is not None:
+            raise ValueError(
+                "extra_circuit is a quantum reservoir composed after the feature map; the "
+                "'fourier' backend builds no circuit to compose it onto. Use a quantum "
+                "backend for a QELM."
+            )
+        return FourierFeatureProjector(n_qubits, data_map_func=data_map_func,
+                                       observables=observables)
+
     if max_bond is not None and backend in ("statevector", "quimb_exact"):
         raise ValueError(
             f"max_bond={max_bond!r} caps an MPS bond dimension, which the {backend!r} "

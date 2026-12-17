@@ -14,6 +14,7 @@ from qbiocode.utils.projection import (  # noqa: E402
     AER_MAX_REPS,
     EXACT_MIN_QUBITS,
     MPS_FRIENDLY_ENTANGLEMENT,
+    CLASSICAL_BACKENDS,
     SUPPORTED_BACKENDS,
     AerMPSFeatureMapProjector,
     StatevectorFeatureMapProjector,
@@ -23,6 +24,11 @@ from qbiocode.utils.projection import (  # noqa: E402
 
 #: Small enough to stay fast, large enough that 'full' differs from 'linear'.
 N = 10
+
+#: The simulators. 'fourier' is the classical control, which reproduces only the 'Z'
+#: reps=1 circuit, so it cannot be held to the ZZ reference these tests use; it has its
+#: own equivalence tests in test_projection_fourier.py.
+QUANTUM_BACKENDS = tuple(b for b in SUPPORTED_BACKENDS if b not in CLASSICAL_BACKENDS)
 
 #: Strictly increasing, so any permutation of features changes the answer.
 X_ROW = np.linspace(0.1, 3.0, N)
@@ -35,14 +41,14 @@ def reference():
                                          entanglement="linear").project_row(X_ROW)
 
 
-@pytest.mark.parametrize("backend", SUPPORTED_BACKENDS)
+@pytest.mark.parametrize("backend", QUANTUM_BACKENDS)
 def test_all_backends_agree(backend, reference):
     """Switching backend must be a performance decision, never a numerical one."""
     proj = make_projector(N, encoding="ZZ", reps=1, entanglement="linear", backend=backend)
     np.testing.assert_allclose(proj.project_row(X_ROW), reference, atol=1e-9)
 
 
-@pytest.mark.parametrize("backend", SUPPORTED_BACKENDS)
+@pytest.mark.parametrize("backend", QUANTUM_BACKENDS)
 def test_project_shape_and_row_consistency(backend):
     X = np.random.default_rng(0).uniform(0, np.pi, (4, N))
     proj = make_projector(N, encoding="ZZ", reps=1, entanglement="linear", backend=backend)
@@ -68,11 +74,17 @@ def test_non_2d_input_is_rejected():
         proj.project(X_ROW)          # a single row, not a matrix
 
 
-@pytest.mark.parametrize("backend", SUPPORTED_BACKENDS)
+@pytest.mark.parametrize("backend", QUANTUM_BACKENDS)
 def test_wrong_feature_width_is_rejected(backend):
     proj = make_projector(4, encoding="ZZ", reps=1, backend=backend)
     with pytest.raises(ValueError):
         proj.project_row([1.0, 2.0, 3.0])
+
+
+@pytest.mark.parametrize("encoding, reps", [("ZZ", 1), ("P", 1), ("Z", 2)])
+def test_fourier_refuses_a_circuit_it_does_not_reproduce(encoding, reps):
+    with pytest.raises(ValueError, match="reproduces only encoding='Z' at reps=1"):
+        make_projector(4, encoding=encoding, reps=reps, backend="fourier")
 
 
 def test_unknown_backend_is_rejected():
