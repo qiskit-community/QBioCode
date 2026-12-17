@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import RandomizedSearchCV
+from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
 from sklearn.neural_network import MLPClassifier
 from sklearn.svm import SVC
 
@@ -230,10 +230,13 @@ def _resolve_head_args(classical_models_args, heads):
         # one -- a `{low, high}` range, which a RandomizedSearchCV cannot sample -- is
         # reported before the quantum projection is computed rather than after. Without
         # this the same ValueError still arrived, but from inside the head loop, having
-        # paid for the projection first. TabPFN's block is constructor settings rather
-        # than a grid, so there is nothing to build for it.
+        # paid for the projection first. TabPFN's block is constructor settings, where a
+        # list is a set of candidates (see _split_tabpfn_settings): checked by the same
+        # split build_head makes.
         if head != "tabpfn" and block:
             build_param_grid(f"qpl head {head!r}", block)
+        elif head == "tabpfn" and block:
+            _split_tabpfn_settings(block)
     # A block for a head that is not running is silently dead otherwise, and the usual
     # cause is a head missing from `classical_models` -- worth a line, not an error.
     unused = sorted(set(blocks) - set(heads))
@@ -343,8 +346,11 @@ def compute_qpl(
             values to try, a bare scalar is a one-value list, and ``None``/``[]`` leaves
             the estimator's own default in force. For the TabPFN head, which has no
             grid, the mapping is its constructor settings (``model_version``,
-            ``n_estimators``, ...). A head not named here keeps its default grid, so
-            omitting this argument reproduces the shipped behaviour exactly.
+            ``n_estimators``, ...): a scalar is fixed, and a list of two or more values
+            is searched by a ``GridSearchCV`` on ``HEAD_CV`` folds, e.g.
+            ``{'tabpfn': {'balance_probabilities': [True, False]}}``. A head not named
+            here keeps its default grid, so omitting this argument reproduces the
+            shipped behaviour exactly.
         data_map (str or bool): How features become gate angles, as in
             :func:`qbiocode.learning.compute_pqk.compute_pqk`. ``'unit'`` (the default,
             and QPL's historical map) keeps every multiplicative factor of a feature at
@@ -863,9 +869,9 @@ def compute_qpl(
             "feature_map_reps": reps,
             "entanglement": entanglement,
             # Every other head is a RandomizedSearchCV and carries best_params_.
-            # TabPFN is fitted bare -- see create_tabpfn_model for why -- so there is
-            # no search result to report and its own settings are the honest answer.
-            "best_params": getattr(estimator, "best_params_", None) or estimator.get_params(),
+            # TabPFN is fitted bare unless its settings name candidates; either way its
+            # row reports the full settings it ran with (_head_best_params).
+            "best_params": _head_best_params(method, estimator),
             # Add other hyperparameters as needed
         }
         # Only when not the default, so 'unit' rows stay identical to earlier results.
@@ -874,8 +880,10 @@ def compute_qpl(
         if float(bandwidth) != 1.0:
             hyperparameters["bandwidth"] = bandwidth
         # Likewise only when set, so internal-mode rows are unchanged.
-        # The bare TabPFN head has no search, so no head metric is recorded for it.
-        if head_scoring is not None and method != "tabpfn":
+        # A bare TabPFN head has no search, so no head metric is recorded for it; a
+        # searched one selected on head_scoring like every other head.
+        if head_scoring is not None and (method != "tabpfn"
+                                         or isinstance(estimator, GridSearchCV)):
             hyperparameters["head_scoring"] = head_scoring
         if head_max_iter is not None and method == "svc":
             hyperparameters["head_max_iter"] = head_max_iter
@@ -1054,6 +1062,62 @@ def _head_estimator(head, seed, max_iter=None):
     )
 
 
+#: TabPFN settings that pick the checkpoint rather than tune inference. Searching them
+#: would compare different models under one head label, so a list is refused.
+_TABPFN_UNSEARCHABLE = frozenset({"model_version", "model_path", "device"})
+
+
+def _split_tabpfn_settings(settings):
+    """``(fixed, searched)`` of a TabPFN head's settings block.
+
+    A scalar is a fixed constructor setting, as it always was. A list or tuple of two or
+    more values is a set of candidates; a one-element list is that value, fixed, so
+    ``[True]`` costs no search. ``searched`` is ready for ``GridSearchCV(param_grid=)``.
+
+    Raises:
+        ValueError: on a ``{low, high}`` range (a grid enumerates values and cannot
+            sample one), an empty list, or a list for a checkpoint-selecting key.
+    """
+    fixed, searched = {}, {}
+    for key, value in dict(to_plain(settings)).items():
+        if isinstance(value, Mapping):
+            raise ValueError(
+                f"qpl head 'tabpfn': {key}={value!r} is a range; TabPFN's head settings "
+                f"are values or lists of candidates, e.g. "
+                f"{{'balance_probabilities': [True, False]}}."
+            )
+        if isinstance(value, (list, tuple)):
+            values = list(value)
+            if not values:
+                raise ValueError(f"qpl head 'tabpfn': {key} is an empty list.")
+            if len(values) == 1:
+                fixed[key] = values[0]
+                continue
+            if key in _TABPFN_UNSEARCHABLE:
+                raise ValueError(
+                    f"qpl head 'tabpfn': {key} selects the checkpoint and cannot be "
+                    f"searched; give one value."
+                )
+            searched[key] = values
+        else:
+            fixed[key] = value
+    return fixed, searched
+
+
+def _head_best_params(head, estimator):
+    """What a head's results row reports as ``best_params``.
+
+    A searched sklearn head reports its search winner, as before. TabPFN reports its FULL
+    settings whether or not it was searched -- the bare head always has, and a searched
+    one reporting only the searched keys would make its rows look unlike every earlier
+    TabPFN row.
+    """
+    if head == "tabpfn":
+        fitted = getattr(estimator, "best_estimator_", estimator)
+        return fitted.get_params()
+    return getattr(estimator, "best_params_", None) or estimator.get_params()
+
+
 def build_head(head, seed, scoring=None, max_iter=None, search_args=None):
     """The downstream model for one QPL head, searched over its own hyperparameters.
 
@@ -1082,7 +1146,9 @@ def build_head(head, seed, scoring=None, max_iter=None, search_args=None):
 
     Returns:
         A ``RandomizedSearchCV``, or for ``'tabpfn'`` a bare classifier (see
-        :func:`create_tabpfn_model`).
+        :func:`create_tabpfn_model`) -- or, when its settings give a list of candidates
+        for some key, a ``GridSearchCV`` over just those keys (see
+        :func:`_split_tabpfn_settings`).
 
     Raises:
         ImportError: If the head's library is unusable -- ``compute_qpl`` filters those
@@ -1090,9 +1156,31 @@ def build_head(head, seed, scoring=None, max_iter=None, search_args=None):
         ValueError: If ``head`` is not a known head, or ``search_args`` is malformed.
     """
     if head == "tabpfn":
-        # No search: the weights are frozen, so there are no training hyperparameters
-        # to vary. `search_args` for this head is its own constructor settings.
-        return create_tabpfn_model(seed, **dict(search_args or {}))
+        # The weights are frozen, so there are no training hyperparameters; `search_args`
+        # for this head is its own inference settings. Scalars are fixed. A list names
+        # candidates, chosen by a GridSearchCV on HEAD_CV folds of the projection with
+        # the same `scoring` as the other heads -- because one of those settings,
+        # balance_probabilities, is not "near-identical": it moves balanced accuracy by
+        # ~0.14 on imbalanced data, and the standalone TabPFN arm searches it.
+        fixed, searched = _split_tabpfn_settings(search_args or {})
+        bare = create_tabpfn_model(seed, **fixed)
+        if not searched:
+            return bare
+        return GridSearchCV(
+            estimator=bare,
+            param_grid=searched,
+            cv=HEAD_CV,
+            scoring=scoring,
+            # One at a time: each candidate is a transformer forward pass, and a loky
+            # worker per candidate would load the checkpoint once per worker.
+            n_jobs=1,
+            refit=True,
+            # A failed fit raises its own error, as the bare head's does. sklearn's
+            # default scores it NaN and ends in "All the N fits failed", a ValueError
+            # that compute_qpl cannot recognise as a gated checkpoint, so the whole run
+            # was lost after the projection was paid for instead of this head skipped.
+            error_score="raise",
+        )
 
     estimator = _head_estimator(head, seed, max_iter=max_iter)
     search_args = dict(search_args or {})
@@ -1151,11 +1239,19 @@ def create_tabpfn_model(seed, model_version=TABPFN_DEFAULT_VERSION, model_path="
     Every sibling head is a ``RandomizedSearchCV`` because its estimator has training
     hyperparameters worth searching. TabPFN has none: the weights are pretrained and
     frozen, ``fit`` only memorises the training rows, and what it exposes are
-    inference settings that move accuracy very little. Wrapping it as the others are
-    would cost ``HEAD_N_ITER * HEAD_CV`` transformer forward passes -- 200 at the
-    settings used above -- per projection, per embedding, per split, to choose between
-    near-identical candidates. Running it once at its defaults is both the honest
-    configuration and the affordable one, which is rather the point of the model.
+    inference settings. Wrapping it as the others are would cost
+    ``HEAD_N_ITER * HEAD_CV`` transformer forward passes -- 200 at the settings used
+    above -- per projection, per embedding, per split, so by default it runs once at
+    its defaults.
+
+    Most of those settings do move accuracy very little. One does not:
+    ``balance_probabilities`` reweights the predicted probabilities by the training
+    class frequencies, and on imbalanced data it moves balanced accuracy by ~0.14 (the
+    Region A benchmark, where the standalone TabPFN arm chose ``True`` on every split of
+    every dataset with a minority under 30% and this head, unsearched, ran ``False``).
+    So :func:`build_head` searches a setting given as a list -- typically
+    ``{'balance_probabilities': [True, False]}``, ``2 * HEAD_CV`` forward passes -- and
+    this factory builds the estimator that search wraps.
 
     ``model_path`` is resolved through
     :func:`qbiocode.learning.compute_tabpfn.resolve_model_path` rather than left at
