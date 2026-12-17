@@ -44,6 +44,16 @@ Campaigns (--campaign):
   d48   full1-d48-* / tcga1-d48-*: the same at --n-components 48, for the d24 candidates.
         Datasets narrower than 48 (pc3, backache) run unembedded at full width. Paired and
         labelled as d24 (``<model>@d48``).
+  qtb   full1-qtb-rdm1 / full1-qtb-rdm2nn: qt's qpl re-run on the 8 imbalanced tabular
+        Region A datasets with the TabPFN head SEARCHING balance_probabilities, as the
+        standalone TabPFN arm always did. Paired on the cell, as qt. Labelled
+        ``<model>@<measurement>+bal`` so it sits beside qt's arm, not on top of it.
+  fourier  full1-fourier-rdm1 / full1-fourier-rdm2nn: the CLASSICAL control --
+        projection_backend 'fourier', the same angles/widths/heads with no circuit, on the
+        46 tabular Region A datasets. Paired on the cell. Relabelled so it can never be
+        read as a quantum arm: ``qpl_opt_<head>`` -> ``fourier_qpl_<head>@<measurement>``,
+        ``pqk_opt`` -> ``fourier_pqk@<measurement>``; its measurement column stays set,
+        because it decides the projection's width.
 """
 import argparse
 import os
@@ -51,18 +61,38 @@ import sys
 
 import pandas as pd
 
+#: Campaigns that ran on the tabular corpus only, and the measurements they ran.
+TABULAR_ONLY = {"qtb": ("rdm1", "rdm2nn"), "fourier": ("rdm1", "rdm2nn")}
+_TAGS = {"rdm1": "rdm1", "rdm2nn": "rdm2_nn", "rdm2": "rdm2"}
+
+
 def campaign_runs(campaign):
     """{run id: (corpus, measurement)} of one campaign."""
+    if campaign in TABULAR_ONLY:
+        return {f"full1-{campaign}-{tag}": ("tabular", _TAGS[tag])
+                for tag in TABULAR_ONLY[campaign]}
     corpora = ((("tcgameth1", "tcgameth"),) if campaign == "methqt"
                else (("full1", "tabular"), ("tcga1", "tcga")))
     tag = "qt" if campaign == "methqt" else campaign
     return {f"{corpus_run}-{tag}-{m_tag}": (corpus, measurement)
             for corpus_run, corpus in corpora
-            for m_tag, measurement in (("rdm1", "rdm1"), ("rdm2nn", "rdm2_nn"),
-                                       ("rdm2", "rdm2"))}
+            for m_tag, measurement in _TAGS.items()}
 
 
-CAMPAIGNS = ("qt", "d24", "d48", "methqt")
+def campaign_label(campaign, model, measurement):
+    """The model label a row of ``campaign`` gets in the merged table."""
+    if campaign == "fourier":
+        base = (model.replace("qpl_opt_", "fourier_qpl_", 1) if model.startswith("qpl_opt_")
+                else model.replace("pqk_opt", "fourier_pqk", 1))
+        return f"{base}@{measurement}"
+    if campaign == "qtb":
+        return f"{model}@{measurement}+bal"
+    return f"{model}@{measurement}"
+
+
+CAMPAIGNS = ("qt", "d24", "d48", "methqt", "qtb", "fourier")
+#: Campaigns that re-use their baseline's embeddings, so they pair on the whole cell.
+CELL_PAIRED = ("qt", "methqt", "qtb", "fourier")
 RUNS = campaign_runs("qt")
 QUANTUM_PREFIXES = ("pqk", "qpl")
 CELL = ["Dataset", "embeddings", "iteration"]
@@ -77,7 +107,7 @@ def main():
     ap.add_argument("--baseline", help="ModelResults_merged.csv, to check the pairing")
     ap.add_argument("--campaign", choices=CAMPAIGNS, default="qt")
     ap.add_argument("--runs", nargs="+", default=None,
-                    help="a subset of the campaign's runs (default: all six)")
+                    help="a subset of the campaign's runs (default: all of them)")
     args = ap.parse_args()
     runs = campaign_runs(args.campaign)
     if args.runs is None:
@@ -85,8 +115,7 @@ def main():
     unknown = sorted(set(args.runs) - set(runs))
     if unknown:
         ap.error(f"not runs of campaign {args.campaign!r}: {unknown}; it has {list(runs)}")
-    # qt and methqt re-use their baseline's embeddings, so they pair on the whole cell.
-    pair_on = CELL if args.campaign in ("qt", "methqt") else ["Dataset", "iteration"]
+    pair_on = CELL if args.campaign in CELL_PAIRED else ["Dataset", "iteration"]
 
     frames, problems = [], []
     for run in args.runs:
@@ -106,7 +135,10 @@ def main():
         meas = pd.Series(measurement, index=df.index).where(quantum, "")
         df = pd.concat([pd.DataFrame({"run": run, "corpus": corpus, "measurement": meas},
                                      index=df.index), df], axis=1)
-        df["model"] = df["model"] + "@" + meas.where(quantum, args.campaign)
+        quantum_label = [campaign_label(args.campaign, m, measurement)
+                         for m in df["model"]]
+        df["model"] = pd.Series(quantum_label, index=df.index).where(
+            quantum, df["model"] + "@" + args.campaign)
         frames.append(df)
         print(f"{run:18s} {len(df):6d} rows  {df.Dataset.nunique():3d} datasets  "
               f"{dict(df.model.str.split('@').str[0].value_counts())}")

@@ -35,6 +35,20 @@ offset=${QBC_TASK_OFFSET:-0}
 tasks=${QBC_TASKS:-}
 PY=${QBC_PY:-python}
 
+# QBC_EXPECT_REPO: the checkout qbiocode must import from. The shared environment is an
+# EDITABLE install of one user's checkout, so a run that needs different code points
+# PYTHONPATH at its own clone -- and a PYTHONPATH that failed to reach the node would
+# otherwise run the other checkout silently, with results that look fine. Unset: no check.
+if [ -n "${QBC_EXPECT_REPO:-}" ]; then
+  got=$("$PY" -c 'import os, qbiocode; print(os.path.dirname(os.path.dirname(os.path.realpath(qbiocode.__file__))))' 2>&1)
+  want=$(cd "$QBC_EXPECT_REPO" 2>/dev/null && pwd -P)
+  if [ "$got" != "$want" ]; then
+    echo "qbiocode imports from '$got', not QBC_EXPECT_REPO='$QBC_EXPECT_REPO' (PYTHONPATH='${PYTHONPATH:-}'); refusing to run" >&2
+    exit 3
+  fi
+  echo "qbiocode from $got" >&2
+fi
+
 # Before anything is written, including the done-check and the logs.
 if [ -n "${QBC_UMASK:-}" ]; then
   umask "$QBC_UMASK" || { echo "QBC_UMASK='${QBC_UMASK}' is not a valid umask" >&2; exit 2; }
