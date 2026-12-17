@@ -41,6 +41,7 @@ tuned" so switching ``tuner`` cannot change *which* hyperparameters are searched
 import contextlib
 import contextvars
 import io
+import itertools
 import logging
 import math
 import numbers
@@ -466,6 +467,135 @@ def _finite_size(space):
     return total
 
 
+#: Sampler draws allowed per trial of budget. A repeated draw is answered from memory
+#: and costs no fit, so this only bounds a sampler that keeps revisiting known points.
+_MAX_DRAWS_PER_TRIAL = 20
+#: Repeated draws in a row after which a finite search enqueues an unseen point.
+_REPEAT_STREAK = 5
+#: Above this many points an unseen point is looked for by random draws only.
+_ENUMERABLE = 100_000
+
+
+def _params_key(params):
+    """A hashable identity for one configuration (choices may be lists)."""
+    return tuple(sorted((name, repr(_plain_scalar(value))) for name, value in params.items()))
+
+
+def _grid_points(space):
+    """Every point of a finite space, in config order (the first choice varies slowest)."""
+    names = list(space)
+    for combo in itertools.product(*(space[name].values for name in names)):
+        yield dict(zip(names, combo))
+
+
+def _unseen_point(space, seen, rng):
+    """A point of a finite space not yet in ``seen``, or None when there is none."""
+    names = list(space)
+    for _ in range(1000):
+        point = {name: space[name].values[rng.integers(len(space[name]))] for name in names}
+        if _params_key(point) not in seen:
+            return point
+    if _finite_size(space) <= _ENUMERABLE:
+        unseen = [p for p in _grid_points(space) if _params_key(p) not in seen]
+        if unseen:
+            return unseen[rng.integers(len(unseen))]
+    return None
+
+
+def _optimize_distinct(study, evaluate, space, n_trials, *, enqueue=None, seed=None):
+    """Run ``study`` so that its budget buys ``n_trials`` *distinct* configurations.
+
+    TPE draws its start-up trials at random, with replacement, from a seeded stream.
+    On a space of lists that wasted budget two ways: a space no larger than the budget
+    (8 bandwidths, 8 ``var_smoothing`` values) had its budget cut to its size and was
+    then sampled with replacement, so about a third of its points were never tried; and
+    a larger one re-fitted configurations it had already scored, about 4 of 30 trials.
+
+    * A finite space with at most ``n_trials`` points is searched exhaustively: the
+      default (``enqueue``) is trial 0 and every other point is enqueued once, in config
+      order. The sampler is not consulted.
+    * Otherwise the sampler proposes as before, but a configuration already evaluated
+      is answered from memory -- the same value, no fit -- and does not count. After
+      ``_REPEAT_STREAK`` repeats in a row, a finite search enqueues an unseen point.
+
+    A repeat is marked with the user attribute ``duplicate_of`` and is never the best
+    trial (the first trial at a value wins a tie, and the original always comes first).
+    A failed configuration counts against the budget once and is not retried.
+
+    Args:
+        study (optuna.Study): A fresh study, nothing enqueued.
+        evaluate (callable): ``evaluate(trial, params) -> float`` for a new
+            configuration; it may return NaN (a FAIL) or raise ``optuna.TrialPruned``.
+        space (dict): From :func:`build_search_space`, after any widening for the default.
+        n_trials (int): The budget of distinct configurations.
+        enqueue (dict or None): Trial 0's values (the default config), if any.
+        seed (int or None): Seeds the choice of a forced unseen point.
+
+    Returns:
+        int: The number of distinct configurations evaluated.
+    """
+    size = _finite_size(space)
+    budget = min(n_trials, size) if size is not None else n_trials
+    if enqueue:
+        study.enqueue_trial(enqueue)
+    if size is not None and size <= n_trials:
+        default_key = (_params_key(enqueue)
+                       if enqueue and set(enqueue) == set(space) else None)
+        for point in _grid_points(space):
+            if _params_key(point) != default_key:
+                study.enqueue_trial(point)
+    seen = {}
+    state = {"distinct": 0, "streak": 0}
+    rng = np.random.default_rng(seed)
+
+    def objective(trial):
+        params = {name: spec.suggest(trial, name) for name, spec in space.items()}
+        key = _params_key(params)
+        if key in seen:
+            state["streak"] += 1
+            number, value = seen[key]
+            trial.set_user_attr("duplicate_of", number)
+            if value is None:          # the original was pruned
+                raise optuna.TrialPruned()
+            return value
+        state["streak"] = 0
+        state["distinct"] += 1
+        try:
+            value = evaluate(trial, params)
+        except optuna.TrialPruned:
+            seen[key] = (trial.number, None)
+            raise
+        seen[key] = (trial.number, value)
+        return value
+
+    def stop_or_force(study, trial):
+        if state["distinct"] >= budget:
+            study.stop()
+        elif size is not None and state["streak"] >= _REPEAT_STREAK:
+            point = _unseen_point(space, seen, rng)
+            if point is not None:
+                study.enqueue_trial(point)
+            state["streak"] = 0
+
+    study.optimize(objective, n_trials=budget * _MAX_DRAWS_PER_TRIAL, n_jobs=1,
+                   callbacks=[stop_or_force])
+    if state["distinct"] < budget:
+        logger.warning(
+            "the sampler found only %d distinct configurations in %d draws (budget %d); "
+            "the search used those.", state["distinct"], len(study.trials), budget,
+        )
+    return state["distinct"]
+
+
+def _best_distinct(study):
+    """``study.best_trial``, mapped back to the original if it is a repeat."""
+    best = study.best_trial
+    original = best.user_attrs.get("duplicate_of")
+    if original is None:
+        return best
+    return next(t for t in study.trials if t.number == original)
+
+
 def _plain_scalar(value):
     """A numpy scalar as the Python number it holds; anything else unchanged.
 
@@ -697,14 +827,10 @@ def _validation_study(estimator_cls, space, validation, *, n_trials, model, seed
     enqueue, space, whole = _default_trial(model, space, default_params)
     # Trial 0 is the default config only when every searched default was enqueued.
     is_default = bool(enqueue) and whole
-    size = _finite_size(space)
-    if size is not None:
-        n_trials = min(n_trials, size)
     records = {}
     unconverged = set()
 
-    def objective(trial):
-        params = {name: spec.suggest(trial, name) for name, spec in space.items()}
+    def objective(trial, params):
         start = time.perf_counter()
         record = TrialRecord(
             number=trial.number, params=params, value=math.nan, state="FAIL",
@@ -741,12 +867,10 @@ def _validation_study(estimator_cls, space, validation, *, n_trials, model, seed
         direction="maximize",
         sampler=optuna.samplers.TPESampler(seed=seed),
     )
-    if enqueue:
-        study.enqueue_trial(enqueue)
     # A NaN return is how a trial is marked FAIL without stopping the study: Optuna
     # records it as failed, TPE ignores it, and the next trial runs.
     with _suppress_unstorable_choice_warning():
-        study.optimize(objective, n_trials=n_trials, n_jobs=1)
+        _optimize_distinct(study, objective, space, n_trials, enqueue=enqueue, seed=seed)
     return _tuned_from_study(study, records, model, metric, validation, fixed=fixed,
                              unconverged=unconverged)
 
@@ -761,9 +885,12 @@ def _tuned_from_study(study, records, model, metric, validation, *, fixed=None,
     and the caller's refit -- which :func:`check_fit_status` warns about in turn -- runs
     on it. Any other all-failed study raises.
     """
-    complete = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+    # Counted over the distinct configurations evaluated (`records`), not the study's
+    # trials: a repeated draw is answered from memory by _optimize_distinct, holds no
+    # record, and is no evidence of anything.
     trials = [records[t.number] for t in study.trials if t.number in records]
-    numbers = {t.number for t in study.trials}
+    complete = [r for r in trials if r.state == "COMPLETE"]
+    numbers = set(records)
     if not complete and numbers and numbers <= set(unconverged):
         first = records[min(numbers)]
         logger.warning(
@@ -773,7 +900,7 @@ def _tuned_from_study(study, records, model, metric, validation, *, fixed=None,
             len(numbers), model, first.number, dict(first.params),
         )
         return TunedParams(
-            first.params, metric=metric, score=float("nan"), n_trials=len(study.trials),
+            first.params, metric=metric, score=float("nan"), n_trials=len(trials),
             trials=trials, best_trial=first.number, val_idx=validation.val_idx,
             y_val=validation.y_val, fixed=fixed,
         )
@@ -783,16 +910,17 @@ def _tuned_from_study(study, records, model, metric, validation, *, fixed=None,
             f"is no best configuration to report. The trial log (level INFO) names the "
             f"params and error of each; check the 'gridsearch_{model}_args' block."
         )
-    failed = len(study.trials) - len(complete)
+    failed = len(trials) - len(complete)
     if failed:
         logger.warning(
             "%d of %d tuning trials for %r failed and were recorded as FAIL; the best "
-            "of the %d that ran was used.", failed, len(study.trials), model,
+            "of the %d that ran was used.", failed, len(trials), model,
             len(complete),
         )
+    best = _best_distinct(study)
     return TunedParams(
-        study.best_params, metric=metric, score=study.best_value,
-        n_trials=len(study.trials), trials=trials, best_trial=study.best_trial.number,
+        best.params, metric=metric, score=best.value,
+        n_trials=len(trials), trials=trials, best_trial=best.number,
         val_idx=validation.val_idx, y_val=validation.y_val, fixed=fixed,
     )
 
@@ -873,12 +1001,7 @@ def run_study(
         enqueue, space, _ = _default_trial(model or estimator_cls.__name__, space,
                                         default_params)
 
-    size = _finite_size(space)
-    if size is not None:
-        n_trials = min(n_trials, size)
-
-    def objective(trial):
-        params = {name: spec.suggest(trial, name) for name, spec in space.items()}
+    def objective(trial, params):
         estimator = estimator_cls(**params, **fixed)
         with warnings.catch_warnings():
             # A trial landing on a non-converging corner (saga at max_iter=5000, say)
@@ -893,18 +1016,16 @@ def run_study(
         direction="maximize",
         sampler=optuna.samplers.TPESampler(seed=seed),
     )
-    if enqueue:
-        study.enqueue_trial(enqueue)
-    # n_jobs=1 on purpose. model_run.py already fans the models out over joblib
-    # workers, and on macOS a QBioCode process has three LLVM OpenMP runtimes mapped
-    # in under one install name (torch, qiskit-aer, xgboost); adding another layer of
-    # threads is what kills the process in __kmp_fork_barrier, below Python and so
-    # without a traceback. Parallelism belongs at the model level, where it already is.
+    # n_jobs=1 on purpose (inside _optimize_distinct). model_run.py already fans the
+    # models out over joblib workers, and on macOS a QBioCode process has three LLVM
+    # OpenMP runtimes mapped in under one install name (torch, qiskit-aer, xgboost);
+    # adding another layer of threads is what kills the process in __kmp_fork_barrier,
+    # below Python and so without a traceback. Parallelism belongs at the model level.
     with _suppress_unstorable_choice_warning():
-        study.optimize(objective, n_trials=n_trials, n_jobs=1)
-    return TunedParams(
-        study.best_params, metric=metric, score=study.best_value, n_trials=len(study.trials)
-    )
+        distinct = _optimize_distinct(study, objective, space, n_trials,
+                                      enqueue=enqueue, seed=seed)
+    best = _best_distinct(study)
+    return TunedParams(best.params, metric=metric, score=best.value, n_trials=distinct)
 
 
 def search_hyperparameters(
@@ -1247,14 +1368,10 @@ def run_function_study(
     enqueue = {}
     if default_params is not None:
         enqueue, space, _ = _default_trial(model, space, default_params)
-    size = _finite_size(space)
-    if size is not None:
-        n_trials = min(n_trials, size)
 
     failures = []
 
-    def objective(trial):
-        params = {name: spec.suggest(trial, name) for name, spec in space.items()}
+    def objective(trial, params):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -1277,8 +1394,6 @@ def run_function_study(
         direction="maximize",
         sampler=optuna.samplers.TPESampler(seed=seed),
     )
-    if enqueue:
-        study.enqueue_trial(enqueue)
     # Serial for the same reason as run_study: model_run already parallelises over
     # models, and the quantum stack maps its own OpenMP runtime in alongside torch's.
     #
@@ -1295,9 +1410,11 @@ def run_function_study(
         scoring_args["qpl_projection_dir"] = scratch
         scoring_args["qelm_projection_dir"] = scratch
         with _suppress_unstorable_choice_warning():
-            study.optimize(objective, n_trials=n_trials, n_jobs=1)
+            distinct = _optimize_distinct(study, objective, space, n_trials,
+                                          enqueue=enqueue, seed=seed)
 
-    completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+    completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
+                 and "duplicate_of" not in t.user_attrs]
     if not completed:
         detail = "\n  ".join(failures[:5]) or "no trials ran"
         raise ValueError(
@@ -1308,15 +1425,14 @@ def run_function_study(
         )
     if failures:
         warnings.warn(
-            f"{len(failures)} of {n_trials} tuning trials for {model!r} failed and were "
+            f"{len(failures)} of {distinct} tuning trials for {model!r} failed and were "
             f"skipped; the best of the {len(completed)} that ran was used. First "
             f"failure: {failures[0]}",
             UserWarning,
             stacklevel=2,
         )
-    best = TunedParams(
-        study.best_params, metric=metric, score=study.best_value, n_trials=len(study.trials)
-    )
+    chosen = _best_distinct(study)
+    best = TunedParams(chosen.params, metric=metric, score=chosen.value, n_trials=distinct)
     if data_key is not None:
         # Best-effort: a failed write is logged and ignored, costing later resamples a
         # redundant search rather than aborting a sweep hours in over a cache file.
@@ -1386,13 +1502,9 @@ def _validation_function_study(compute_fn, space, args, validation, *, model, n_
     enqueue, space, whole = _default_trial(model, space, default_params)
     # Trial 0 is the default config only when every searched default was enqueued.
     is_default = bool(enqueue) and whole
-    size = _finite_size(space)
-    if size is not None:
-        n_trials = min(n_trials, size)
     records = {}
 
-    def objective(trial):
-        params = {name: spec.suggest(trial, name) for name, spec in space.items()}
+    def objective(trial, params):
         record = TrialRecord(
             number=trial.number, params=params, value=math.nan, state="FAIL",
             is_default=is_default and trial.number == 0,
@@ -1431,15 +1543,14 @@ def _validation_function_study(compute_fn, space, args, validation, *, model, n_
         direction="maximize",
         sampler=optuna.samplers.TPESampler(seed=seed),
     )
-    if enqueue:
-        study.enqueue_trial(enqueue)
     # The scratch projection directory: see run_function_study.
     with tempfile.TemporaryDirectory(prefix="qbiocode_tuning_") as scratch:
         scoring_args["pqk_projection_dir"] = scratch
         scoring_args["qpl_projection_dir"] = scratch
         scoring_args["qelm_projection_dir"] = scratch
         with _suppress_unstorable_choice_warning():
-            study.optimize(objective, n_trials=n_trials, n_jobs=1)
+            _optimize_distinct(study, objective, space, n_trials, enqueue=enqueue,
+                               seed=seed)
 
     best = _tuned_from_study(study, records, model, metric, validation, fixed=fixed)
     if reseed is not None:
