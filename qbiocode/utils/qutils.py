@@ -610,15 +610,18 @@ def get_feature_map(feature_map, feat_dimension, reps=1, entanglement="linear", 
     """
     This function returns a feature map based on the specified type and parameters.
     It supports 'Z', 'ZZ', 'P' and 'heisenberg' feature maps, constructing it using the
-    specified feature dimension,
-    number of repetitions, entanglement type, and data mapping function.
+    specified feature dimension, number of repetitions, entanglement type, and data
+    mapping function.
+
     Args:
         feature_map (str): Type of the feature map ('Z', 'ZZ', 'P' or 'heisenberg';
             see heisenberg_feature_map, which uses n + 1 qubits).
-        feat_dimension (int): Number of qubits for the feature map.
+        feat_dimension (int): Number of features: also the number of qubits, except
+            for 'heisenberg', which builds one more.
         reps (int): Number of repetitions for the feature map.
         entanglement (str): Type of entanglement for the feature map.
         data_map_func (callable, optional): Function to map data to the feature map parameters.
+
     Returns:
         feature_map: An instance of the specified feature map type.
         feat_dimension (int): The number of qubits in the feature map.

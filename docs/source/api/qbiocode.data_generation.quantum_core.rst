@@ -7,7 +7,7 @@ qbiocode.data_generation.quantum_core module
 .. currentmodule:: qbiocode.data_generation.quantum_core
 
 .. automodule:: qbiocode.data_generation.quantum_core
-    :members: DATA_MAPS, ENTANGLEMENTS, Pauli, SMALL_HILBERT_DIM, as_float_list, as_list, blas_limit, dense_pauli, engineered_labels, ensure_unique_names, even_sector_ground_state, evo_encoding_state, expvals, fwht, heisenberg_terms, ising_terms, level_spacing_ratio, pauli_ops, pauli_sum, pool_local, pool_z2_even, rbf, reject_name_for_sweep, shot_noise, sparse_observable, sqrtm_psd, threshold, walsh_degree_profile, write_dataset, zz_feature_state
+    :members: DATA_MAPS, ENTANGLEMENTS, LABEL_NOISE_KEY, LIABILITY_RULE, N_REFERENCE, Pauli, REFERENCE_ENTROPY, SMALL_HILBERT_DIM, THRESHOLD_FROM, apply_label_model, as_float_list, as_list, blas_limit, check_label_model, dense_pauli, engineered_labels, ensure_unique_names, even_sector_ground_state, evo_encoding_state, expvals, fwht, heisenberg_terms, is_default_label_model, ising_terms, label_suffix, level_spacing_ratio, liability_labels, pauli_ops, pauli_sum, pool_local, pool_z2_even, rbf, reference_rng, reject_name_for_sweep, shot_noise, sparse_observable, sqrtm_psd, threshold, walsh_degree_profile, write_dataset, zz_feature_state
     :undoc-members:
     :show-inheritance:
     :member-order: bysource
@@ -27,9 +27,11 @@ qbiocode.data_generation.quantum_core module
     .. autosummary::
         :nosignatures:
 
+        apply_label_model
         as_float_list
         as_list
         blas_limit
+        check_label_model
         dense_pauli
         engineered_labels
         ensure_unique_names
@@ -38,13 +40,17 @@ qbiocode.data_generation.quantum_core module
         expvals
         fwht
         heisenberg_terms
+        is_default_label_model
         ising_terms
+        label_suffix
         level_spacing_ratio
+        liability_labels
         pauli_ops
         pauli_sum
         pool_local
         pool_z2_even
         rbf
+        reference_rng
         reject_name_for_sweep
         shot_noise
         sparse_observable

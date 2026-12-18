@@ -259,7 +259,7 @@ projection_backend: 'auto'    # omit entirely to keep the historical behaviour
 projection_n_jobs: 1          # rows are independent; -1 uses every core
 ```
 
-Requires the `[mps]` extra for every value except `statevector`:
+Requires the `[mps]` extra for every value except `statevector` and `fourier`:
 
 ```bash
 pip install 'qbiocode[mps]'
@@ -281,6 +281,14 @@ pip install 'qbiocode[mps]'
 - `'quimb_exact'`: exact tensor-network contraction, no truncation. The fastest option for
   `entanglement: 'full'` once the circuit is wide enough that a dense statevector cannot
   cope.
+- `'fourier'`: not a simulator but the **classical control**, and the one value that does
+  change the numbers. No circuit is run: each input becomes the angle the `'Z'` feature
+  map applies, and each Pauli slot a Fourier feature of it (`X` cos, `Y` sin, `Z` the
+  second harmonic; a multi-qubit observable is the product of its factors), so the
+  projection has the quantum arm's width and layout and the same heads see it. For `'Z'`
+  at `reps: 1`, a product state, the `X` and `Y` columns equal the statevector projection
+  exactly. It accepts only `encoding: 'Z'` at `reps: 1`, so search `bandwidth` alone, and
+  `'auto'` never picks it.
 ```
 
 **Which backend wins depends on the feature map, not on the data.** `'auto'` encodes the
@@ -659,7 +667,11 @@ cross_validation: 5  # folds used to score each candidate
 ```
 
 `tuner: optuna` spends `n_trials` fits, steering them with a TPE sampler toward the
-region that has been scoring well. `tuner: grid` restores the exhaustive
+region that has been scoring well. Each of those fits is a different configuration. A
+block that describes no more combinations than `n_trials` (eight bandwidths, say) is
+searched exhaustively, every combination exactly once; in a larger block, a combination
+the sampler proposes a second time is answered from memory rather than refitted, and
+does not use up the budget. `tuner: grid` restores the exhaustive
 `GridSearchCV` sweep, which fits *every* combination -- the `gridsearch_rf_args`
 block below is 576 combinations, or 2,880 fits at `cross_validation: 5`. Ranges
 require `tuner: optuna`; under `tuner: grid` every entry must be a list.
@@ -881,7 +893,13 @@ qpl_args:
   classical_models: ['svc', 'rf', 'tabpfn']
   classical_models_args:
     svc:    {C: [0.1, 1, 10], kernel: ['rbf', 'linear']}
-    tabpfn: {n_estimators: 4}      # inference settings: TabPFN has no grid
+    tabpfn: {n_estimators: 4}      # inference settings: a scalar is fixed
+
+# A list in TabPFN's settings is searched on the head's own folds.
+qpl_args:
+  classical_models: ['catboost', 'tabpfn']
+  classical_models_args:
+    tabpfn: {balance_probabilities: [True, False]}
 ```
 
 Available: `rf`, `mlp`, `svc`, `lr`, `xgb`, `catboost`, `tabpfn`. The default is
@@ -909,13 +927,25 @@ refused here, because the downstream searches enumerate values rather than sampl
 A model you do not name keeps its default grid, so omitting the key entirely reproduces
 the shipped behaviour.
 
-TabPFN is the one downstream model with no hyperparameter search, and that is a property
-of the model rather than a special case: its weights are pretrained and frozen, so `fit`
-only memorises the training rows and what it exposes are *inference* settings, not
-training hyperparameters. Searching them would cost 200 transformer forward passes per
-projection to choose between near-identical candidates. It also has a hard ten-class
-limit that `ignore_pretraining_limits` does not waive; an unsuitable target drops that
-one model with a warning and the rest of the run continues.
+TabPFN is the one downstream model with no default search, and that is a property of the
+model rather than a special case: its weights are pretrained and frozen, so `fit` only
+memorises the training rows and what it exposes are *inference* settings, not training
+hyperparameters. Its `classical_models_args` block is therefore those settings: a scalar
+is fixed, and by default the head runs once at its own defaults. A list of two or more
+values is a set of candidates, chosen by a `GridSearchCV` on the head's own 5 folds with
+the same scoring as the other heads -- `{balance_probabilities: [True, False]}` costs 11
+fits per projection (2 candidates x 5 folds, then the refit) instead of 1. That one is
+worth searching on imbalanced data: it reweights the predicted probabilities by the
+training class frequencies and moves balanced accuracy by about 0.14. On the Region A
+benchmark the standalone TabPFN arm, which searches it, chose `True` on every split of
+every dataset whose minority class is under 30%. A one-value list is that value, fixed. A range, an empty list, or a list for
+`model_version`, `model_path` or `device` (which pick the checkpoint) is refused before
+the projection is computed.
+
+TabPFN also has a hard ten-class limit that `ignore_pretraining_limits` does not waive; an
+unsuitable target drops that one model with a warning and the rest of the run continues.
+So do unavailable weights (licence not accepted, gated checkpoint), whether or not its
+settings are searched.
 
 Every trial fits all of the named downstream models and a candidate projection is scored
 by their *mean* tuning metric, so narrowing the list makes a tuned QPL run proportionally

@@ -8,6 +8,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### `input_range`: an in-fold rescale of the inputs for qsvc, pqk and qpl
+
+- `input_range: [lo, hi]` in `qsvc_args`, `pqk_args` or `qpl_args` MinMax-scales every
+  feature to `[lo, hi]` before `bandwidth` and the feature map. The scale is fitted on the
+  rows the fit trains on (a trial's fit rows while tuning, the training rows at the refit)
+  and applied unchanged, without clipping, to the held-out rows. A column constant on the
+  fit rows maps to mid-range.
+- Why: the pipeline's MinMax scaling runs *before* PCA/UMAP, so an embedded column can
+  span many units while the bandwidth grid assumes `[0, 1]`. `[0, 1]` puts embedded
+  coordinates back on that scale inside each fold.
+- Never searched: the `_opt` wrappers fix it for every trial and the refit, and under
+  `split_mode: manifest` an `<arm>_args` value reaches them as a fixed setting. It is
+  recorded in the parameter column and keys the pqk/qpl projection cache. Unset (the
+  default), rows, results and cache keys are exactly as before.
+- `generate_pilot_configs.py --input-range LO,HI` writes it into a run's job configs.
+
+#### `encoding: heisenberg`: the Hamiltonian-evolution embedding, for pqk and qpl
+
+- The embedding of Huang et al. 2021 (E3), built as qml-benchmarks' `ProjectedQuantumKernel`
+  builds it (`qutils.heisenberg_feature_map`): `n` features drive an open chain of
+  **`n + 1` qubits** from a fixed random product state through `reps` Trotter steps of
+  `exp(-i tau x_j (XX + YY + ZZ)_{j,j+1} / 2)`. The reference scales its inputs to
+  `[-pi/2, pi/2]`, which `input_range` does.
+- Needs `projection_backend: statevector` or `aer_mps` (`auto` picks `aer_mps`, exact at any
+  width); `entanglement: linear` only; `data_map` ignored. Projections are sized by the
+  circuit, `3(n + 1)` wide at `rdm1`. On Aer MPS the chain keeps its native
+  `rxx`/`ryy`/`rzz` gates.
+- The arms that assume one qubit per feature (qsvc, vqc, qnn, qelm, the quantum embedding,
+  the quimb projector) refuse it. `generate_pilot_configs.py --quantum-space heisenberg`
+  writes its search space.
+
+#### `projection_backend: 'fourier'`: a classical control for pqk and qpl
+
+- `FourierFeatureProjector` runs no circuit. Each input becomes the angle the `'Z'` feature
+  map applies, and each Pauli slot a Fourier feature of it (`X` cos, `Y` sin, `Z` the
+  second harmonic; multi-qubit observables the product), so the projection has the quantum
+  arm's width and the same heads are fitted on it. For `'Z'` at `reps: 1` the `X`/`Y`
+  columns equal the statevector projection to machine precision.
+- Only `encoding: 'Z'` at `reps: 1`, no `max_bond`, no reservoir; `auto` never picks it.
+  `generate_pilot_configs.py --projection-backend fourier` searches `bandwidth` alone.
+
+#### QPL's TabPFN head searches list-valued settings
+
+- In `classical_models_args: {tabpfn: {...}}` a scalar is still a fixed setting; a list of
+  two or more values is now searched by a `GridSearchCV` on the head's 5 folds, with the
+  other heads' scoring. `{balance_probabilities: [True, False]}` is the case it is for: the
+  bare head ran `False` and lost about 0.14 balanced accuracy to the standalone TabPFN arm
+  on imbalanced data, at almost the same AUC.
+- Ranges, empty lists and lists for the checkpoint-selecting keys are refused before the
+  projection is computed. A gated checkpoint still drops just this head with a warning.
+  `generate_pilot_configs.py --qpl-head-args` writes the block.
+
+#### Liability-threshold labels for the quantum dataset generators
+
+- Every family can replace `1[F > median(F)]` with
+  `y = 1[sqrt(h2) z + sqrt(1 - h2) e > t]`, `z` the standardised target and `e` Gaussian
+  noise on its own random stream: `--h2`, `--prevalence`, `--threshold-from
+  sample|reference`, `--n-reference`, `--label-seed`. The rungs of an `h2` ladder share
+  rows, features and `F`, so comparisons along it are paired.
+- At the defaults the output is byte-identical. Off them the dataset name gains a suffix,
+  the metadata a `label_model` block with the Bayes ceiling (`bayes_auc`,
+  `bayes_balanced_accuracy`) and `label_noise_rate`. `benchmark/create_synthetic_datasets.py
+  --label-rungs` writes one dataset per rung. See the Quantum datasets page.
+
 #### QELM: a quantum extreme learning machine as a first-class model
 
 A fifth quantum arm, `qelm`, selectable from `model:` alongside `pqk`, `qpl`, `qsvc`,
@@ -264,6 +328,19 @@ cache entry for all of them. `qprofiler` always passes a real per-pass key, so t
 unreachable through the apps; it is pinned with the reasoning in the new test file.
 
 ### Fixed
+
+#### The tuning budget re-fitted some configurations and never tried others
+
+- Optuna's TPE draws its start-up trials with replacement. A list space no larger than
+  `n_trials` had its budget cut to its size and was then sampled with replacement, so about
+  a third of its points were never tried (the Fourier control's 8 bandwidths: 5 ever tried,
+  in every one of 2,520 cells); a larger one re-fitted configurations it had already scored,
+  about 4 of 30 trials per cell for QPL, PQK and TabPFN.
+- Every study now spends its budget on distinct configurations: a finite space no larger
+  than `n_trials` is searched exhaustively, each point once (the default first, when there
+  is one); in any
+  other, a repeated proposal is answered from memory, with no fit, and does not count. The
+  reported trial count is the number of distinct configurations.
 
 #### QPL wrote the training rows into the test projection for some cache paths
 

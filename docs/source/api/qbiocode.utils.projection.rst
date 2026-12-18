@@ -7,7 +7,7 @@ qbiocode.utils.projection module
 .. currentmodule:: qbiocode.utils.projection
 
 .. automodule:: qbiocode.utils.projection
-    :members: AER_MAX_REPS, AerMPSFeatureMapProjector, EXACT_MIN_QUBITS, MPS_FRIENDLY_ENTANGLEMENT, SUPPORTED_BACKENDS, StatevectorFeatureMapProjector, choose_backend, make_projector
+    :members: AER_MAX_REPS, AerMPSFeatureMapProjector, CLASSICAL_BACKENDS, EXACT_MIN_QUBITS, FOURIER_BASIS, FourierFeatureProjector, MPS_FRIENDLY_ENTANGLEMENT, SUPPORTED_BACKENDS, StatevectorFeatureMapProjector, choose_backend, make_projector, resolve_observables
     :undoc-members:
     :show-inheritance:
     :member-order: bysource
@@ -21,6 +21,7 @@ qbiocode.utils.projection module
         :nosignatures:
 
         AerMPSFeatureMapProjector
+        FourierFeatureProjector
         StatevectorFeatureMapProjector
 
     Functions:
@@ -30,6 +31,7 @@ qbiocode.utils.projection module
 
         choose_backend
         make_projector
+        resolve_observables
 
 
 
