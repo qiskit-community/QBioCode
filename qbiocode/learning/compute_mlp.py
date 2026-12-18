@@ -3,13 +3,12 @@
 import time
 
 import numpy as np
-from sklearn.model_selection import GridSearchCV
 from sklearn.multiclass import OneVsOneClassifier, OneVsRestClassifier
 from sklearn.neural_network import MLPClassifier
 
 # ====== Additional local imports ======
-from qbiocode.learning._grid import build_param_grid
-from qbiocode.learning._tuning import build_search_space, run_study
+from qbiocode.learning._tuning import search_hyperparameters, tuning_scorer
+from qbiocode.learning.compute_fold import estimator_param_names, fold_fixed
 from qbiocode.evaluation.model_evaluation import extract_binary_scores, modeleval
 
 # ====== Scikit-learn imports ======
@@ -162,6 +161,8 @@ def compute_mlp_opt(
     *,
     tuner="optuna",
     n_trials=50,
+    validation=None,
+    default_params=None,
 ):
     """
     This function also generates a model using a Multi-layer Perceptron (mlp), a neural network, as implemented in scikit-learn
@@ -175,21 +176,21 @@ def compute_mlp_opt(
     This function is designed to be used in a supervised learning context, where the goal is to classify data points.
 
     Args:
-            X_train (numpy.ndarray): Training features.
-            X_test (numpy.ndarray): Test features.
-            y_train (numpy.ndarray): Training labels.
-            y_test (numpy.ndarray): Test labels.
-            args (dict): Additional arguments, such as config parameters.
-            verbose (bool): If True, prints additional information during execution.
-            cv (int): Number of cross-validation folds.
-            model (str): Name of the model being used.
-            hidden_layer_sizes (tuple or list): The ith element represents the number of neurons in the ith hidden layer.
-            activation (str or list): Activation function for the hidden layer.
-            max_iter (int or list): Maximum number of iterations.
-            solver (str or list): The solver for weight optimization.
-            alpha (float or list): L2 penalty (regularization term) parameter.
-            learning_rate (str or list): Learning rate schedule for weight updates.
-            random_state (int or None): Seed for the estimator's own randomness. QProfiler fills this in from the run's ``seed`` so two runs at one seed agree; None leaves the estimator drawing from the global RNG.
+        X_train (numpy.ndarray): Training features.
+        X_test (numpy.ndarray): Test features.
+        y_train (numpy.ndarray): Training labels.
+        y_test (numpy.ndarray): Test labels.
+        args (dict): Additional arguments, such as config parameters.
+        verbose (bool): If True, prints additional information during execution.
+        cv (int): Number of cross-validation folds.
+        model (str): Name of the model being used.
+        hidden_layer_sizes (tuple or list): The ith element represents the number of neurons in the ith hidden layer.
+        activation (str or list): Activation function for the hidden layer.
+        max_iter (int or list): Maximum number of iterations.
+        solver (str or list): The solver for weight optimization.
+        alpha (float or list): L2 penalty (regularization term) parameter.
+        learning_rate (str or list): Learning rate schedule for weight updates.
+        random_state (int or None): Seed for the estimator's own randomness. QProfiler fills this in from the run's ``seed`` so two runs at one seed agree; None leaves the estimator drawing from the global RNG.
         tuner (str): Which search to run. ``'optuna'`` (default) spends ``n_trials`` on
             Optuna's TPE sampler, which also allows a hyperparameter to be given as a
             ``{low, high}`` range rather than a list. ``'grid'`` restores the exhaustive
@@ -198,9 +199,18 @@ def compute_mlp_opt(
             automatically when the configured values describe fewer distinct
             combinations than that, so a small block does not re-evaluate the same
             models.
+        validation (ValidationSplit or None): ``split_mode: manifest``: every trial is
+            one fit on ``validation.X_fit`` scored on ``validation.X_val``, and the
+            unsearched keys of ``default_params`` are fixed for the trials and the refit
+            (see :func:`qbiocode.learning.compute_fold.fold_fixed`). None (the default)
+            is the cross-validated search, unchanged.
+        default_params (dict or None): The arm's default config, enqueued as trial 0.
+
     Returns:
-            modeleval (dict): A dictionary containing the evaluation metrics of the model on the test dataset, including accuracy, AUC, F1 score,
-                      and the time taken to train and validate the model, along with the best parameters found during the search.
+        modeleval (dict): A dictionary containing the evaluation metrics of the model on
+            the test dataset, including accuracy, AUC, F1 score, and the time taken to
+            train and validate the model, along with the best parameters found during
+            the search.
     """
 
     beg_time = time.time()
@@ -216,30 +226,26 @@ def compute_mlp_opt(
         "learning_rate": learning_rate,
     }
 
-    # Optuna by default; the exhaustive grid stays reachable so a number published
-    # against it can still be reproduced. Both engines are handed the same
-    # `candidates`, so switching `tuner` never changes *which* hyperparameters are
-    # searched -- only how the search spends its fits.
-    if tuner == "grid":
-        search = GridSearchCV(
-            MLPClassifier(random_state=random_state),
-            param_grid=build_param_grid("mlp", candidates),
-            cv=cv,
-        )
-        search.fit(X_train, y_train)
-        best_params = search.best_params_
-    else:
-        best_params = run_study(
-            MLPClassifier,
-            build_search_space("mlp", candidates),
-            X_train,
-            y_train,
-            cv=cv,
-            n_trials=n_trials,
-            seed=random_state,
-            fixed={"random_state": random_state},
-        )
-    best_mlp = MLPClassifier(**best_params, random_state=random_state)
+    fixed = {"random_state": random_state}
+    if validation is not None:
+        fixed = fold_fixed("mlp", candidates, default_params,
+                           estimator_param_names(MLPClassifier), fixed)
+    best_params = search_hyperparameters(
+        "mlp",
+        MLPClassifier,
+        candidates,
+        X_train,
+        y_train,
+        cv=cv,
+        tuner=tuner,
+        scoring=tuning_scorer(args),
+        n_trials=n_trials,
+        seed=random_state,
+        fixed=fixed,
+        validation=validation,
+        default_params=default_params,
+    )
+    best_mlp = MLPClassifier(**best_params, **fixed)
     best_mlp.fit(X_train, y_train)
 
     # Make predictions and calculate accuracy

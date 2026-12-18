@@ -33,29 +33,42 @@ hfda
 hydra-core
 ipykernel
 joblib
-matplotlib
-networkx
-numpy
+matplotlib>=3.9
+# >= 3.0 is a correctness floor, not a preference. networkx 2.x's
+# normalized_laplacian_matrix calls `sp.errstate(...)` -- scipy's long-deprecated
+# re-export of numpy's errstate -- which modern scipy (1.18 here) no longer provides. On
+# that pair nx.normalized_laplacian_matrix raises AttributeError, and
+# qbiocode.evaluation.graph_evaluation catches it per metric family, so the whole spectral
+# block (spectral_gap and its neighbours) comes back NaN with only a warning. Both
+# packages were unpinned, so a fresh resolve could land there: measured on networkx 2.8.5
+# + scipy 1.18.1, compute_graph_complexity_metrics raised and
+# tests/test_graph_evaluation_edges.py::...::test_a_disconnected_graph_has_a_zero_spectral_gap
+# failed; on networkx 3.7 all 53 metrics are finite and that file is 38/38 green.
+# networkx 3.x uses np.errstate.
+networkx>=3.0
+# Allow the NumPy 2.3.4 required by hdlib; keep the shared stack bounded.
+# Python 3.10 can still resolve an older NumPy 2.x release.
+numpy>=2,<=2.3.4
 optuna
-pandas
+pandas>=2,<3
 # pyMFE supplies the dataset-complexity meta-features used by
 # qbiocode.evaluation.evaluate (see qbiocode/evaluation/mfe_features.py).
 # It pulls in `gower`; every other dependency of it is already declared here.
 pymfe
 pyyaml
-qiskit==2.2.0
-qiskit-aer==0.17.0
+qiskit==2.4.2
+qiskit-aer==0.17.2
 qiskit-algorithms==0.4.0
 qiskit-ibm-runtime==0.44.0
 qiskit-ibm-transpiler==0.11.0
-qiskit-machine-learning==0.9.0
-qiskit-nature==0.7.2
+qiskit-machine-learning==0.9.1
 scikit-dimension
-scikit-learn
-scipy
+scikit-learn>=1.6
+scipy>=1.14
 seaborn
+threadpoolctl
 torch
-tqdm
+tqdm>=4.67.1
 umap-learn
 xgboost
 

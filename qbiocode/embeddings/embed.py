@@ -14,10 +14,20 @@
 
 import difflib
 import os
+import tempfile
 import warnings
 from functools import lru_cache
 
 import numpy as np
+
+# UMAP/Numba can fail during import when its default cache location is not
+# writable (common in containers, read-only home directories, and fresh Conda
+# environments). Keep an explicit user setting, otherwise provide a writable
+# process cache before importing UMAP below.
+if not os.environ.get("NUMBA_CACHE_DIR"):
+    _numba_cache_dir = os.path.join(tempfile.gettempdir(), "qbiocode-numba")
+    os.makedirs(_numba_cache_dir, exist_ok=True)
+    os.environ["NUMBA_CACHE_DIR"] = _numba_cache_dir
 
 # ====== Qiskit imports ======
 from qiskit import QuantumCircuit
@@ -78,6 +88,7 @@ def pqk(
     data_map_func = qutils.unit_coefficient_data_map if data_map else None
 
     # choose a method for mapping your features onto the circuit
+    qutils.require_one_qubit_per_feature(encoding, "the quantum embedding")
     feature_map, _ = qutils.get_feature_map(
         feature_map=encoding,
         feat_dimension=X_train.shape[1],
@@ -115,23 +126,35 @@ def pqk(
             # These groups are the Pauli X, Y and Z operators on individual qubits
             # Apply the circuit layout to the observable if mapped to device
             if args["backend"] != "simulator":
+                # num_qubits comes from the CIRCUIT, not the backend. On a device the two agree:
+                # transpiling against a 127-qubit backend returns a 127-qubit circuit, and the
+                # observables built either way are byte-identical (checked on FakeManilaV2 and
+                # FakeSherbrooke). On Aer they do not agree -- AerSimulator reports num_qubits=63,
+                # a memory-derived capacity rather than a device width, while transpiling leaves
+                # the circuit at its own width and sets circuit.layout to None. Laying the Pauli
+                # out onto 63 qubits raised, for every estimator-primitive model reached through
+                # backend: 'mps_simulator':
+                #   ValueError: The number of qubits of the circuit (10) does not match the
+                #              number of qubits of the (0,)-th observable (63).
+                # With layout None and num_qubits == circuit.num_qubits the call is the identity,
+                # so this branch now agrees with the else branch on Aer and is unchanged on hardware.
                 observables_x = []
                 observables_y = []
                 observables_z = []
                 for i in range(feat_dimension):
                     observables_x.append(
                         Pauli(id[:i] + "X" + id[(i + 1) :]).apply_layout(
-                            circuit.layout, num_qubits=backend.num_qubits
+                            circuit.layout, num_qubits=circuit.num_qubits
                         )
                     )
                     observables_y.append(
                         Pauli(id[:i] + "Y" + id[(i + 1) :]).apply_layout(
-                            circuit.layout, num_qubits=backend.num_qubits
+                            circuit.layout, num_qubits=circuit.num_qubits
                         )
                     )
                     observables_z.append(
                         Pauli(id[:i] + "Z" + id[(i + 1) :]).apply_layout(
-                            circuit.layout, num_qubits=backend.num_qubits
+                            circuit.layout, num_qubits=circuit.num_qubits
                         )
                     )
             else:
@@ -386,6 +409,87 @@ def check_embedding_name(embedding: str) -> str:
     return name
 
 
+#: Feature count a dataset must EXCEED for an embedding to be applied by default.
+#:
+#: Below this width a feature reduction mostly costs information without buying
+#: anything. QProfiler's whole point is comparing models on a dataset's own geometry,
+#: and every quantum learner here already encodes one qubit per feature -- 18 features
+#: is a circuit these models handle directly, so reducing to ``n_components: 3`` first
+#: discards most of the problem and then reports the models' scores on what is left.
+#: The complexity blocks say the same thing from the other side: measured on the
+#: 6-feature ``class_data-1``, PCA to 3 components moves 108 of 115 pyMFE columns, so
+#: what is being profiled after the reduction is largely not the dataset that was
+#: loaded.
+#:
+#: This is a *default*, not a rule -- :func:`resolve_embeddings` takes the threshold as
+#: an argument and ``embedding_min_features: 0`` in the config turns it off entirely.
+DEFAULT_EMBEDDING_MIN_FEATURES = 18
+
+
+def resolve_embeddings(
+    embeddings, n_features, min_features=DEFAULT_EMBEDDING_MIN_FEATURES
+):
+    """Drop feature reductions that a dataset is too narrow to justify.
+
+    Applies the :data:`DEFAULT_EMBEDDING_MIN_FEATURES` policy: an embedding is worth
+    applying only to a dataset with MORE than ``min_features`` features. On a narrower
+    one the requested embeddings collapse to a single ``'none'`` pass, so the models are
+    compared on the features the file actually carries.
+
+    Collapsing to one pass rather than running each name as a no-op is deliberate.
+    ``embeddings: ['pca', 'nmf', 'none']`` on a 6-feature dataset would otherwise fit
+    every model three times on identical data and write three groups of rows
+    distinguished only by an ``embeddings`` column claiming a reduction that did not
+    happen -- three times the runtime for one result, recorded misleadingly.
+
+    Args:
+        embeddings (Iterable[str]): The requested embedding names, in config order.
+        n_features (int): Feature count of the data the embedding would be fitted on.
+        min_features (int or None): Feature count to exceed. ``0``, ``None`` or
+            ``False`` applies every requested embedding whatever the width, which is
+            how a caller asks for an embedding on a narrow dataset deliberately.
+
+    Returns:
+        tuple: ``(effective, skipped)``. ``effective`` is the list to iterate --
+        unchanged when the dataset is wide enough, else ``['none']``. ``skipped`` names
+        what the threshold removed, for the caller to report; it is empty whenever
+        ``effective`` is the input list, and also when the only requested embedding was
+        ``'none'`` already.
+
+    Raises:
+        ValueError: if ``min_features`` is not a non-negative integer.
+
+    Examples:
+        >>> resolve_embeddings(["pca", "none"], n_features=50)
+        (['pca', 'none'], [])
+        >>> resolve_embeddings(["pca", "nmf"], n_features=6)
+        (['none'], ['pca', 'nmf'])
+        >>> resolve_embeddings(["pca"], n_features=6, min_features=0)
+        (['pca'], [])
+    """
+    requested = list(embeddings)
+    if min_features is None or min_features is False:
+        min_features = 0
+    if isinstance(min_features, bool) or not isinstance(min_features, (int, np.integer)):
+        raise ValueError(
+            f"embedding_min_features must be a non-negative integer (0 disables the "
+            f"threshold); got {min_features!r}."
+        )
+    min_features = int(min_features)
+    if min_features < 0:
+        raise ValueError(
+            f"embedding_min_features must be >= 0; got {min_features}. Use 0 to apply "
+            f"every requested embedding regardless of the feature count."
+        )
+    if n_features > min_features:
+        return requested, []
+
+    skipped = [name for name in requested if str(name).lower().strip() != "none"]
+    if not skipped:
+        return requested, []
+    return ["none"], skipped
+
+
 def _quvine_embed(embedding, X_train, X_test, n_components, n_neighbors=30, quvine_args=None):
     """Embed via QuVINE, treating the (train+test) feature matrix as one cell graph.
 
@@ -456,6 +560,7 @@ def get_embeddings(
     n_components=None,
     method=None,
     quvine_args=None,
+    random_state=None,
 ):
     """Apply an embedding to the training and test datasets.
 
@@ -487,6 +592,21 @@ def get_embeddings(
             when ``embedding`` is a QuVINE method, e.g.
             ``{"walks": {"steps": 4}, "train": {"epochs": 10}}``. Ignored for the
             sklearn modes.
+        random_state (int, optional): Seed for the embeddings that draw random numbers:
+            ``'umap'``, ``'pca'`` (only when sklearn picks its randomized solver),
+            ``'nmf'``, ``'lle'`` and ``'spectral'``. None keeps each estimator's own
+            default, which for UMAP means numpy's global stream AND numba-parallel SGD --
+            not reproducible even from a fixed ``np.random.seed``, because the parallel
+            updates race. With an int, UMAP runs its deterministic single-threaded path,
+            and repeat calls on the same CPU type agree bit for bit. Calls on *different*
+            CPU types do not. numba compiles UMAP's fastmath kernels for the host's
+            instruction set, and the SGD epochs amplify the last-bit differences: on
+            the 2026 pilot, jobs on three host types computed three different UMAP
+            embeddings of every split. PCA varies with BLAS and LAPACK in the same way,
+            though only in the last bits. When processes on different machines must see
+            the same features, e.g.
+            one LSF job per model on the same split, compute the embedding once and
+            share it. QProfiler's ``embedding_cache`` does that.
 
     Returns:
         tuple: ``(X_train_embedded, X_test_embedded)``.
@@ -567,7 +687,16 @@ def get_embeddings(
             quvine_args=quvine_args,
         )
 
-    if n_components > X_train.shape[1]:
+    # 'none' is exempt: it is a pass-through that returns X unchanged and never produces
+    # components, so n_components simply does not apply to it. This mirrors the QuVINE
+    # route above, which skips the same check for the same reason. Without the exemption
+    # every config pairing embeddings: ['none'] with an n_components meant for the wide
+    # datasets (the pilot sets 8 for the > 20-feature band, where it is load-bearing) died
+    # at iteration 1 on any dataset narrower than that value:
+    #   ValueError: n_components=8 exceeds the 4 features in X_train; 'none' cannot
+    #               produce more components than input features.
+    # That took out 3 of the 12 pilot datasets (4, 6 and 7 features) before a single fit.
+    if embedding != "none" and n_components > X_train.shape[1]:
         raise ValueError(
             f"n_components={n_components} exceeds the {X_train.shape[1]} features in "
             f"X_train; {embedding!r} cannot produce more components than input features."
@@ -577,17 +706,19 @@ def get_embeddings(
     else:
         embedding_model = None
         if "pca" == embedding:
-            embedding_model = PCA(n_components=n_components)
+            embedding_model = PCA(n_components=n_components, random_state=random_state)
         elif "nmf" == embedding:
-            embedding_model = NMF(n_components=n_components)
+            embedding_model = NMF(n_components=n_components, random_state=random_state)
         elif "lle" == embedding:
             if method is None:
                 embedding_model = LocallyLinearEmbedding(
-                    n_neighbors=n_neighbors, n_components=n_components, method="standard"
+                    n_neighbors=n_neighbors, n_components=n_components, method="standard",
+                    random_state=random_state,
                 )
             else:
                 embedding_model = LocallyLinearEmbedding(
-                    n_neighbors=n_neighbors, n_components=n_components, method="modified"
+                    n_neighbors=n_neighbors, n_components=n_components, method="modified",
+                    random_state=random_state,
                 )
         elif "isomap" == embedding:
             embedding_model = Isomap(
@@ -595,9 +726,13 @@ def get_embeddings(
                 n_components=n_components,
             )
         elif "umap" == embedding:
+            # n_jobs=1 alongside a seed is what UMAP would force anyway; saying so
+            # up front skips its "n_jobs value -1 overridden to 1" warning.
+            seeded = {} if random_state is None else {"random_state": random_state, "n_jobs": 1}
             embedding_model = UMAP(
                 n_neighbors=n_neighbors,
                 n_components=n_components,
+                **seeded,
             )
 
         if "spectral" == embedding:
@@ -607,7 +742,9 @@ def get_embeddings(
             # the UserWarning above declares it. Same protocol as the QuVINE arms.
             n_train = X_train.shape[0]
             X_all = np.vstack([X_train, X_test])
-            Z = SpectralEmbedding(n_components=n_components, eigen_solver="arpack").fit_transform(X_all)
+            Z = SpectralEmbedding(
+                n_components=n_components, eigen_solver="arpack", random_state=random_state
+            ).fit_transform(X_all)
             return Z[:n_train], Z[n_train:]
 
         X_train = embedding_model.fit_transform(X_train)

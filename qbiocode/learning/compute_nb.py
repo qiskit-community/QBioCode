@@ -2,13 +2,12 @@
 
 import time
 
-from sklearn.model_selection import GridSearchCV
 from sklearn.multiclass import OneVsOneClassifier, OneVsRestClassifier
 from sklearn.naive_bayes import GaussianNB
 
 # ====== Additional local imports ======
-from qbiocode.learning._grid import build_param_grid
-from qbiocode.learning._tuning import build_search_space, run_study
+from qbiocode.learning._tuning import search_hyperparameters, seed_from, tuning_scorer
+from qbiocode.learning.compute_fold import estimator_param_names, fold_fixed
 from qbiocode.evaluation.model_evaluation import extract_binary_scores, modeleval
 
 # ====== Scikit-learn imports ======
@@ -85,6 +84,8 @@ def compute_nb_opt(
     *,
     tuner="optuna",
     n_trials=50,
+    validation=None,
+    default_params=None,
 ):
     """This function generates a model using a Gaussian Naive Bayes (NB) Classifier method as implemented in
     `scikit-learn <https://scikit-learn.org/stable/modules/generated/sklearn.naive_bayes.GaussianNB.html>`__.
@@ -93,6 +94,7 @@ def compute_nb_opt(
     datasets, without having to repeat the search.  The model is trained on the training dataset and validated on the test dataset. The function returns the evaluation of the model
     on the test dataset, including accuracy, AUC, F1 score, and the time taken to train and validate the model across the search.
     This function is designed to be used in a supervised learning context, where the goal is to classify data points.
+
     Args:
         X_train (numpy.ndarray): Training features.
         X_test (numpy.ndarray): Test features.
@@ -111,9 +113,19 @@ def compute_nb_opt(
             automatically when the configured values describe fewer distinct
             combinations than that, so a small block does not re-evaluate the same
             models.
+
+        validation (ValidationSplit or None): ``split_mode: manifest``: every trial is
+            one fit on ``validation.X_fit`` scored on ``validation.X_val``, and the
+            unsearched keys of ``default_params`` are fixed for the trials and the refit
+            (see :func:`qbiocode.learning.compute_fold.fold_fixed`). None (the default)
+            is the cross-validated search, unchanged.
+        default_params (dict or None): The arm's default config, enqueued as trial 0.
+
     Returns:
-        modeleval (dict): A dictionary containing the evaluation metrics of the model on the test dataset, including accuracy, AUC, F1 score,
-                          and the time taken to train and validate the model, along with the best parameters found during the search.
+        modeleval (dict): A dictionary containing the evaluation metrics of the model on
+            the test dataset, including accuracy, AUC, F1 score, and the time taken to
+            train and validate the model, along with the best parameters found during the
+            search.
     """
 
     beg_time = time.time()
@@ -123,34 +135,30 @@ def compute_nb_opt(
     candidates = {
         "var_smoothing": var_smoothing,
     }
-    # Optuna by default; the exhaustive grid stays reachable so a number published
-    # against it can still be reproduced. Both engines are handed the same
-    # `candidates`, so switching `tuner` never changes *which* hyperparameters are
-    # searched -- only how the search spends its fits.
-    if tuner == "grid":
-        search = GridSearchCV(
-            GaussianNB(),
-            param_grid=build_param_grid("nb", candidates),
-            cv=cv,
-        )
-        search.fit(X_train, y_train)
-        best_params = search.best_params_
-    else:
-        best_params = run_study(
-            GaussianNB,
-            build_search_space("nb", candidates),
-            X_train,
-            y_train,
-            cv=cv,
-            n_trials=n_trials,
-            # GaussianNB has no `random_state`, so `model_run._seeded_kwargs` does not
-            # give this function one to pass on. The sampler still needs a seed or a
-            # range over `var_smoothing` would search differently on every run, so read
-            # the run's seed straight off the config.
-            seed=args.get("seed") if isinstance(args, dict) else None,
-            fixed={},
-        )
-    best_nb = GaussianNB(**best_params)
+    fixed = {}
+    if validation is not None:
+        fixed = fold_fixed("nb", candidates, default_params,
+                           estimator_param_names(GaussianNB))
+    best_params = search_hyperparameters(
+        "nb",
+        GaussianNB,
+        candidates,
+        X_train,
+        y_train,
+        cv=cv,
+        tuner=tuner,
+        scoring=tuning_scorer(args),
+        n_trials=n_trials,
+        # GaussianNB has no `random_state`, so `model_run._seeded_kwargs` does not give
+        # this function one to pass on, and there is nothing to fix on the estimator.
+        # The sampler still needs a seed or a range over `var_smoothing` would search
+        # differently on every run, so read the run's seed straight off the config.
+        seed=seed_from(args),
+        fixed=fixed,
+        validation=validation,
+        default_params=default_params,
+    )
+    best_nb = GaussianNB(**best_params, **fixed)
     best_nb.fit(X_train, y_train)
 
     # Make predictions and calculate accuracy

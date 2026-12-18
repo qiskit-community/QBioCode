@@ -70,7 +70,9 @@ from sklearn.model_selection import train_test_split
 # tests/test_openmp_import_order.py.
 import qbiocode
 from qbiocode import learning
-from qbiocode.evaluation.model_run import model_run
+from qbiocode.evaluation.model_evaluation import TUNING_EVIDENCE_COLUMNS
+from qbiocode.evaluation.model_run import QUANTUM_MODELS, model_run
+from qbiocode.learning.compute_tabpfn import tabpfn_is_available
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODEL_RUN_SOURCE = REPO_ROOT / "qbiocode" / "evaluation" / "model_run.py"
@@ -81,15 +83,30 @@ PACKAGE_ROOT = REPO_ROOT / "qbiocode"
 #: tests/integration/conftest.py) but it is part of the *schema*, and the schema is
 #: what the append-mode CSV writer is sized against.
 RESULT_KEYS = frozenset(
-    {"model", "accuracy", "f1_score", "time", "auc", "Model_Parameters"}
+    {
+        "model",
+        "accuracy",
+        "f1_score",
+        "balanced_accuracy",
+        "mcc",
+        "time",
+        "auc",
+        "pr_auc",
+        "Model_Parameters",
+    }
 )
 
-#: The tuned branch swaps exactly one key. Everything else must stay put, or a run
-#: with grid_search on writes a differently-shaped table from one without.
-TUNED_RESULT_KEYS = (RESULT_KEYS - {"Model_Parameters"}) | {"BestParams_Tuned"}
+#: The tuned branch swaps exactly one key and adds the tuning evidence (the metric
+#: searched on, its score, whether the params were reused). Everything else must stay
+#: put, or a run with grid_search on writes a differently-shaped table from one without.
+TUNED_RESULT_KEYS = ((RESULT_KEYS - {"Model_Parameters"}) | {"BestParams_Tuned"}
+                     | set(TUNING_EVIDENCE_COLUMNS))
 
-#: ``model_run`` files three columns per model label.
-LABEL_PREFIXES = ("results", "y_test", "y_predicted")
+#: ``model_run`` files four columns per model label. ``y_score`` is the ranking score
+#: ``modeleval`` feeds to ``roc_auc_score`` and ``average_precision_score``; it is
+#: persisted rather than discarded so a threshold-free metric added later needs no
+#: re-fit. An array, so it is a frame column -- only ``results_*`` reaches the CSV.
+LABEL_PREFIXES = ("results", "y_test", "y_predicted", "y_score")
 
 
 # ----------------------------------------------------------------------------------
@@ -105,12 +122,20 @@ LABEL_PREFIXES = ("results", "y_test", "y_predicted")
 
 
 def _read_dispatch_source():
-    """``({key: (function name, module)}, quantum keys)`` as written in model_run."""
+    """``{key: (function name, module)}`` as written in model_run.
+
+    Only ``compute_ml_dict`` needs reading this way. The quantum set used to be parsed
+    out of the same function body as an ``ast.Set`` literal; it is now the module
+    constant :data:`~qbiocode.evaluation.model_run.QUANTUM_MODELS`, which the
+    visualization layer imports too, so it is imported here rather than re-parsed --
+    fewer moving parts, and it cannot disagree with what the dispatcher actually branches
+    on.
+    """
     tree = ast.parse(MODEL_RUN_SOURCE.read_text(encoding="utf-8"))
     body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "model_run"]
     assert body, f"model_run is no longer a module-level function in {MODEL_RUN_SOURCE}"
 
-    imported, table_node, quantum = {}, None, None
+    imported, table_node = {}, None
     for node in ast.walk(body[0]):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
@@ -119,10 +144,7 @@ def _read_dispatch_source():
             targets = {getattr(t, "id", None) for t in node.targets}
             if "compute_ml_dict" in targets:
                 table_node = node.value
-            elif "quantum_models" in targets:
-                quantum = node.value
     assert isinstance(table_node, ast.Dict), "could not read compute_ml_dict out of model_run"
-    assert isinstance(quantum, ast.Set), "could not read quantum_models out of model_run"
 
     table = {}
     for key_node, value_node in zip(table_node.keys, table_node.values):
@@ -134,15 +156,32 @@ def _read_dispatch_source():
     # Non-vacuity: several tests below iterate this table, and an empty one would
     # make every one of them pass by looping over nothing.
     assert len(table) > 1, "compute_ml_dict parsed as empty; the reader above is stale"
-    return table, frozenset(element.value for element in quantum.elts)
+    return table
 
 
-DISPATCH, QUANTUM_KEYS = _read_dispatch_source()
+DISPATCH = _read_dispatch_source()
+QUANTUM_KEYS = QUANTUM_MODELS
 
 #: The classical learners, derived: everything that is neither a tuned twin nor
-#: quantum. Nine today (svc dt lr nb rf xgb catboost tabpfn mlp).
+#: quantum. Nine with the ``[tabpfn]`` extra installed (svc dt lr nb rf xgb catboost
+#: tabpfn mlp), eight without it.
+#:
+#: ``tabpfn`` drops out when its extra is absent, and the drop belongs *here* rather
+#: than in a skip on each test, because the assertions below are label-set
+#: *equalities* derived from this one list: a key the run cannot produce has to leave
+#: the expectation too, or the equality fails for something that is not the run's
+#: fault. The ``[tabpfn]`` extra is optional by weight and not by accident --
+#: requirements/requirements-base.txt:19 says so, and the ``[dev]`` extra CI installs
+#: does not pull it in -- so its absence is a supported install, which is the same
+#: reasoning tests/test_mps_backend.py:22 applies to ``quimb`` and the ``[mps]`` extra.
+#: The gate is the extra's *presence* only; a test that also needs TabPFN's weights to
+#: load wants conftest's ``tabpfn_ready`` fixture, which probes a real fit.
 CLASSICAL_KEYS = sorted(
-    k for k in DISPATCH if not k.endswith("_opt") and k not in QUANTUM_KEYS
+    k
+    for k in DISPATCH
+    if not k.endswith("_opt")
+    and k not in QUANTUM_KEYS
+    and (k != "tabpfn" or tabpfn_is_available())
 )
 
 #: TabPFN is excluded from the ``n_jobs > 1`` run only. Its first fit imports torch,
@@ -261,7 +300,7 @@ def one_of_each_family(quantum_dataset, tmp_path_factory):
 
 
 class TestTheDispatchTable:
-    """28 entries wired by hand, none of them checked at import time."""
+    """32 entries wired by hand, none of them checked at import time."""
 
     def test_every_entry_resolves_to_the_function_its_key_names(self):
         """A typo'd import or a mis-wired key is otherwise a KeyError in a worker.
@@ -309,9 +348,9 @@ class TestTheDispatchTable:
             f"learners with no '_opt' twin: {sorted(base - tuned)}; "
             f"'_opt' twins with no base entry: {sorted(tuned - base)}"
         )
-        assert len(DISPATCH) == 2 * len(base) == 28, (
+        assert len(DISPATCH) == 2 * len(base) == 32, (
             f"compute_ml_dict holds {len(DISPATCH)} entries for {len(base)} learners; "
-            f"the documented surface is 28 entries for 14 learners"
+            f"the documented surface is 32 entries for 16 learners"
         )
 
     @pytest.mark.parametrize(
@@ -533,7 +572,8 @@ class TestNoResultsTableComesOutRagged:
         A tuned run and an untuned run of the same models end up in the same
         results file often enough (the documented restart workflow appends one to
         the other), so the tuned schema is not free to differ by more than the
-        parameter column. The ``_opt`` label is asserted alongside because it is
+        parameter column and the tuning evidence (``TUNING_EVIDENCE_COLUMNS``, which
+        simply read NaN on the untuned rows of a concatenated table). The ``_opt`` label is asserted alongside because it is
         the only thing that distinguishes the two rows once they are in one table.
         """
         result = _run(
@@ -549,7 +589,8 @@ class TestNoResultsTableComesOutRagged:
         assert _labels(result) == ["dt_opt", "rf_opt"]
         shapes = {label: frozenset(_row(result, label)) for label in _labels(result)}
         assert set(shapes.values()) == {TUNED_RESULT_KEYS}, (
-            f"the tuned rows are not the untuned schema with one key swapped: "
+            f"the tuned rows are not the untuned schema with one key swapped plus the "
+            f"tuning evidence: "
             f"{ {label: sorted(keys) for label, keys in shapes.items()} }"
         )
 
@@ -577,7 +618,7 @@ class TestNoResultsTableComesOutRagged:
                         and piece.value.startswith("results_")
                     ):
                         offenders.setdefault(
-                            str(path.relative_to(REPO_ROOT)), []
+                            path.relative_to(REPO_ROOT).as_posix(), []
                         ).append(node.lineno)
         assert set(offenders) == {"qbiocode/evaluation/model_evaluation.py"}, (
             f"a 'results_<model>' column is built outside modeleval: {offenders}. "
@@ -683,7 +724,7 @@ class TestTheQuantumLabelDefaultsMatchTheDispatchKeys:
     dead on all genuine output -- so this is the spelling that has to stay pinned.
     """
 
-    QUANTUM = ("qsvc", "vqc", "qnn", "pqk", "qpl")
+    QUANTUM = tuple(sorted(QUANTUM_MODELS))
 
     @pytest.mark.parametrize("name", QUANTUM)
     def test_the_base_default_is_the_bare_dispatch_key(self, name):

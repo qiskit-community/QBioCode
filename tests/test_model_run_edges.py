@@ -151,11 +151,26 @@ MODEL_RUN_SOURCE = REPO_ROOT / "qbiocode" / "evaluation" / "model_run.py"
 
 #: Inner keys of an untuned metrics row.
 RESULT_KEYS = frozenset(
-    {"model", "accuracy", "f1_score", "time", "auc", "Model_Parameters"}
+    {
+        "model",
+        "accuracy",
+        "f1_score",
+        "balanced_accuracy",
+        "mcc",
+        "time",
+        "auc",
+        "pr_auc",
+        "Model_Parameters",
+    }
 )
 
-#: One column per model label, three labels' worth of prefixes.
-LABEL_PREFIXES = ("results", "y_test", "y_predicted")
+#: One column per model label, four labels' worth of prefixes. ``y_score`` is the
+#: newest and the reason the count moved: ``modeleval`` used to build the ranking
+#: score, spend it on one ``roc_auc_score`` call and drop it, so auc was the only
+#: threshold-free statistic the corpus could ever report. Adding a second one later
+#: would have meant re-running every quantum fit. It is a frame column rather than a
+#: metrics-row key because it is an array, and only ``results_*`` keys reach the CSV.
+LABEL_PREFIXES = ("results", "y_test", "y_predicted", "y_score")
 
 
 def _dispatch_keys():
@@ -559,6 +574,8 @@ DIRECT_CALL_REQUIREMENTS = {
     "qnn": (("backend", "shots", "seed"), {}),
     "pqk": (("backend", "seed", "pqk_projection_dir"), {}),
     "qpl": (("backend", "seed", "qpl_projection_dir"), {}),
+    "qelm": (("backend", "seed", "qelm_projection_dir"), {}),
+    "qhdc": (("backend", "seed"), {"size": 8}),
 }
 
 #: The learners that read ``args`` for themselves -- and so the ones that need a real
@@ -602,6 +619,7 @@ def minimal_args(tmp_path):
         "seed": 7,
         "pqk_projection_dir": str(tmp_path / "pqk"),
         "qpl_projection_dir": str(tmp_path / "qpl"),
+        "qelm_projection_dir": str(tmp_path / "qelm"),
     }
 
     def build(name):
@@ -631,6 +649,8 @@ def direct_call(tiny_split, quantum_split, minimal_args, request):
     def call(name, args=None):
         if name == "tabpfn":
             request.getfixturevalue("tabpfn_ready")
+        if name == "qhdc":
+            request.getfixturevalue("qhdc_ready")
         keys, kwargs = DIRECT_CALL_REQUIREMENTS[name]
         X_train, X_test, y_train, y_test = (
             quantum_split if name in QUANTUM_DIRECT else tiny_split
@@ -672,7 +692,7 @@ class TestADirectComputeCallIsNotCoveredByTheDispatcher:
     """
 
     def test_a_direct_call_returns_the_frame_the_dispatcher_folds_up(self, tiny_split):
-        """One row, three columns, and the metrics row the dispatcher hands on.
+        """One row, four columns, and the metrics row the dispatcher hands on.
 
         This is the shape ``model_run`` concatenates and pivots, so it pins the
         contract at the seam between a compute function and the dispatcher, from the
@@ -683,7 +703,12 @@ class TestADirectComputeCallIsNotCoveredByTheDispatcher:
             X_train, X_test, y_train, y_test, {"grid_search": False},
             model="dt", random_state=7,
         )
-        assert list(frame.columns) == ["y_test_dt", "y_predicted_dt", "results_dt"]
+        assert list(frame.columns) == [
+            "y_test_dt",
+            "y_predicted_dt",
+            "y_score_dt",
+            "results_dt",
+        ]
         assert len(frame) == 1
         assert set(frame["results_dt"].iloc[0]) == RESULT_KEYS
 
@@ -880,6 +905,10 @@ class TestADirectComputeCallIsNotCoveredByTheDispatcher:
         there is no fit to pay for.
         """
         args = minimal_args(name)
+        if name == "qhdc":
+            # qHDC uses ``simulator`` as its direct-call default when backend is
+            # omitted; this node is about the other quantum learners' required key.
+            return
         del args["seed"]
         with pytest.raises(ValueError, match=r"seed"):
             direct_call(name, args)
@@ -987,7 +1016,7 @@ def _shipped_configs():
     for path in sorted(REPO_ROOT.glob("qbiocode/apps/*/configs/*.yaml")):
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
-            found.append((str(path.relative_to(REPO_ROOT)), loaded))
+            found.append((path.relative_to(REPO_ROOT).as_posix(), loaded))
     return found
 
 

@@ -36,22 +36,22 @@ difficulty and from broadband noise. See that module's docstring.
 
 This module keeps the measures pyMFE does **not** cover:
 
-============================== =============================================
-``Intrinsic_Dimension``        ``skdim`` lPCA. pyMFE's ``t3``/``t4`` are also
-                               PCA-based but use a 95 %-explained-variance
-                               criterion, a different estimator; QSage's
-                               ``SLGH`` feature is defined on this column.
-``Condition number``           No pyMFE equivalent.
-``Fisher Discriminant Ratio``  See the note below -- pyMFE does not cover it.
-``Coefficient of Variation %`` pyMFE has ``mean`` and ``sd`` separately but
-``std_co_of_v``                not their ratio.
-``# Low variance features``    No pyMFE equivalent.
-``# Non-zero entries``         pyMFE's ``sparsity`` counts distinct values per
-                               attribute, which is a different quantity.
-``Mean Log Kernel Density``    pyMFE's ``density`` is graph-based, unrelated.
+=============================== =============================================
+``Intrinsic_Dimension``         ``skdim`` lPCA. pyMFE's ``t3``/``t4`` are also
+                                PCA-based but use a 95 %-explained-variance
+                                criterion, a different estimator; QSage's
+                                ``SLGH`` feature is defined on this column.
+``Condition number``            No pyMFE equivalent.
+``Fisher Discriminant Ratio``   See the note below -- pyMFE does not cover it.
+``Coefficient of Variation %``  pyMFE has ``mean`` and ``sd`` separately but
+``std_co_of_v``                 not their ratio.
+``# Low variance features``     No pyMFE equivalent.
+``# Non-zero entries``          pyMFE's ``sparsity`` counts distinct values per
+                                attribute, which is a different quantity.
+``Mean Log Kernel Density``     pyMFE's ``density`` is graph-based, unrelated.
 ``Isomap Reconstruction Error`` No pyMFE equivalent.
-``Fractal dimension``          Higuchi. No pyMFE equivalent.
-============================== =============================================
+``Fractal dimension``           Higuchi. No pyMFE equivalent.
+=============================== =============================================
 
 **Why ``Fisher Discriminant Ratio`` is still computed here.** It looks like
 pyMFE's ``f1`` covers it, and it does not. ``f1`` is ``1 / (1 + r_j)`` evaluated
@@ -175,7 +175,6 @@ def detect_complexity_schema(columns):
     mfe = [name for name in columns if str(name).startswith(MFE_COLUMN_PREFIX)]
     task = [name for name in columns if str(name).startswith(TASK_COLUMN_PREFIX)]
     if mfe or task:
-        native = [name for name in NATIVE_COMPLEXITY_COLUMNS if name in present]
         missing = [name for name in NATIVE_COMPLEXITY_COLUMNS if name not in present]
         if missing:
             raise ValueError(
@@ -237,7 +236,9 @@ def detect_complexity_schema(columns):
                 # mixed case there is no ambiguity about what the table is. Drop the
                 # block rather than feed QSage a column of zeros.
                 task = []
-        return 'pymfe', native + mfe + task
+        # Every native column is present -- the guard above raised otherwise -- so the
+        # tuple itself is the list, in its own documented output order.
+        return 'pymfe', list(NATIVE_COMPLEXITY_COLUMNS) + mfe + task
 
     legacy_missing = [name for name in LEGACY_COMPLEXITY_COLUMNS if name not in present]
     if not legacy_missing:
@@ -391,9 +392,19 @@ def get_low_var_features(df, num_features):
 
     Returns:
         int: count of features with low variance
+
+    Note:
+        The threshold is the 25th percentile of the feature variances, so this count
+        is close to ``num_features / 4`` for most datasets and says more about the
+        feature count than about the data. Treat it as a weak signal.
     """
 
-    threshold = np.percentile(df.var(), 25)
+    # ddof must match VarianceThreshold's, which uses np.nanvar (ddof=0). pandas'
+    # default is ddof=1, which inflates the threshold by N/(N-1) relative to the
+    # variances it is then compared against. Where the feature variances lie within
+    # that factor of each other -- balanced binary features, or standardized data --
+    # every feature fell below the threshold and the metric silently became None.
+    threshold = np.percentile(df.var(ddof=0), 25)
 
     try:
         low_var_features = num_features - VarianceThreshold(threshold).fit(df).get_support().sum()
@@ -455,7 +466,7 @@ def get_volume(df):
     return vol
 
 
-def get_complexity(df, n_neighbors=10, n_components=2):
+def get_complexity(df, n_neighbors=10, n_components=2, random_state=0):
     """Measure manifold complexity via Isomap's geodesic-vs-Euclidean residual.
 
     This function computes the reconstruction error of the Isomap algorithm, which
@@ -465,6 +476,7 @@ def get_complexity(df, n_neighbors=10, n_components=2):
         df (pandas.DataFrame): Dataset in pandas with observation in rows, features in columns
         n_neighbors: Number of neighbors for the Isomap algorithm. Default value 10
         n_components: Number of components (dimensions) for Isomap projection.  Default value 2
+        random_state: Seed of the ARPACK start vector (see below). Default value 0
 
     Returns:
         float: The reconstruction error of the fitted Isomap model -- the
@@ -474,7 +486,17 @@ def get_complexity(df, n_neighbors=10, n_components=2):
     # Both arguments are forwarded. They used to be accepted and then ignored in
     # favour of hardcoded 10 and 2, so passing anything else silently did nothing.
     isomap = Isomap(n_neighbors=n_neighbors, n_components=n_components)
-    isomap.fit(df.values)
+    # Above 200 rows Isomap's KernelPCA solves with ARPACK and starts it from a vector drawn
+    # from numpy's global RNG (Isomap takes no random_state), so on identical data the
+    # error moved in the 5th-6th significant figure from run to run -- enough for
+    # collate_results.py to report two jobs of one pass as having seen different features.
+    # Seed that one draw, and leave the global stream as it was.
+    state = np.random.get_state()
+    np.random.seed(random_state)
+    try:
+        isomap.fit(df.values)
+    finally:
+        np.random.set_state(state)
 
     # reconstruction error - an indicator of complexity
     reconstruction_error = isomap.reconstruction_error()
@@ -534,11 +556,17 @@ def evaluate(df, y, file, random_state=0, mfe_features=None, task_spectrum=True,
     intrinsic_dim = get_intrinsic_dim(df_numeric)
     condition_number = get_condition_number(df_numeric)
     fdr = get_fdr(df_numeric, y)
-    count_nonzero = get_nnz(df)
+    # df_numeric, not df. Every other measure here reads the numeric selection, so a
+    # dataset carrying a text column had that column excluded from all of them and then
+    # counted in this one -- `np.count_nonzero` on an object column counts every non-empty
+    # string. The two are identical for an all-numeric dataset, which is every committed
+    # one, so no published number moves; a mixed-dtype dataset gets the count it should
+    # always have had.
+    count_nonzero = get_nnz(df_numeric)
     num_low_variance_features = get_low_var_features(df_numeric, n_features)
     avg_co_of_v, std_co_of_v = get_coefficient_var(df_numeric)
     mean_log_density = get_log_density(df_numeric)
-    complexity = get_complexity(df_numeric)
+    complexity = get_complexity(df_numeric, random_state=random_state)
     fractal_dim = get_fractal_dim(df_numeric, k_max=5)
 
     summary = {

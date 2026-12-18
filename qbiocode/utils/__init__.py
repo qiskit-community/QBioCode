@@ -9,7 +9,11 @@ Available Functions
 -------------------
 - scaler_fn: Data scaling and normalization
 - feature_encoding: Encode features for quantum circuits
-- qml_winner: Identify best performing quantum model
+- qml_winner: Identify best performing quantum model (DESCRIPTIVE ONLY -- biased
+  post-hoc argmax; reports classical wins on 84/84 datasets under a pure null)
+- select_winners: unbiased classical-vs-quantum verdicts with confidence intervals
+- fair_winner: select_winners plus the CSVs, as a drop-in for qml_winner
+- corpus_inference: corpus-level t / Wilcoxon / sign tests over per-dataset deltas
 - checkpoint_restart: Save and load model checkpoints
 - track_progress: Track progress of dataset processing
 - combine_results: Combine evaluation results from multiple runs
@@ -47,6 +51,7 @@ Usage
 
 from .combine_evals_results import combine_results, track_progress
 from .dataset_checkpoint import checkpoint_restart
+from .dataset_io import SUPPORTED_SUFFIXES, dataset_files, read_table
 from .find_duplicates import find_duplicate_files
 from .find_string import find_string_in_files
 from .generate_qml_configs import generate_qml_experiment_configs
@@ -58,7 +63,22 @@ from .tabpfn_account import (
     load_tabpfn_token,
     write_token_template,
 )
-from .qc_winner_finder import qml_winner
+from .qc_winner_finder import (
+    aggregate_benchmark,
+    collect_kernel_diagnostics,
+    fair_winner,
+    qml_winner,
+)
+from .kernel_diagnostics import kernel_report
+from .fair_selection import (
+    TIE_SEPARATOR,
+    WinnerReport,
+    arm_iteration_table,
+    corpus_inference,
+    iteration_floor_half_width,
+    model_side,
+    select_winners,
+)
 from .tutorial_data import tutorial_data_dirs, tutorial_data_path
 from .qutils import (
     execute_circuit,
@@ -82,11 +102,26 @@ __all__ = [
     "describe_token_source",
     "load_tabpfn_token",
     "write_token_template",
+    # Input datasets: one reader per supported format, chosen by extension
+    "read_table",
+    "dataset_files",
+    "SUPPORTED_SUFFIXES",
     # Data preprocessing
     "scaler_fn",
     "feature_encoding",
     # Model management
     "qml_winner",
+    "fair_winner",
+    "aggregate_benchmark",
+    "collect_kernel_diagnostics",
+    "kernel_report",
+    "select_winners",
+    "corpus_inference",
+    "arm_iteration_table",
+    "iteration_floor_half_width",
+    "model_side",
+    "WinnerReport",
+    "TIE_SEPARATOR",
     "checkpoint_restart",
     # Results management
     "track_progress",

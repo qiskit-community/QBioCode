@@ -20,8 +20,12 @@ folder_path: 'data/ld_data_v2'
 file_dataset: 'ALL'
 # or use a list as below, to only select a few datasets
 # file_dataset: ['file1', 'file2', 'file3', etc]
+#
+# Datasets may be .csv or .parquet (named with the extension); 'ALL' discovers both and
+# the two are interchangeable. The notebook writes .csv, which needs nothing extra;
+# Parquet needs  pip install "qbiocode[parquet]".
 
-# Set to True if your CSV files have row names in the first column
+# Set to True if your dataset files have row names in the first column
 # If True, the first column will be used as index and excluded from features
 # If False (default), all columns except the last are treated as features
 index_col: False
@@ -58,6 +62,14 @@ n_jobs: 1
 # embeddings: ['none']
 embeddings: ['none', 'pca']
 
+# Embeddings are applied only to a dataset with MORE than `embedding_min_features`
+# features -- 18 by default, because below that width a reduction mostly costs
+# information (these models encode one qubit per feature, so 18 is a circuit they handle
+# directly). This tutorial's data is deliberately narrower than that AND the comparison
+# it draws is between 'none' and 'pca', so it opts out of the threshold entirely. This is
+# the documented way to embed a narrow dataset on purpose.
+embedding_min_features: 0
+
 # number of dimensions (features) to embed (reduce) your data down to
 n_components: 3
 
@@ -69,7 +81,7 @@ n_components: 3
 # model_version 'v2', whose weights download anonymously.
 # qsvc/vqc/qnn are the expensive quantum ones and are left out; add them for a real
 # sweep, but expect the runtime to grow by much more than a third:
-#   model: [..., 'qsvc', 'vqc', 'qnn', 'pqk']
+#   model: [..., 'qsvc', 'vqc', 'qnn', 'pqk', 'qhdc']
 model: ['lr', 'nb', 'dt', 'rf', 'svc', 'mlp', 'xgb', 'catboost', 'tabpfn', 'pqk']
 
 average: 'weighted'
@@ -400,3 +412,9 @@ gridsearch_qpl_args: {'encoding': ['Z', 'ZZ'],
                       'reps': [1, 2],
                       'entanglement': ['linear', 'full']
                      }
+
+# qHDC receives QProfiler's already-scaled split. To tune it, set
+# tune_quantum: True above; qHDC then reports as qhdc_opt.
+qhdc_args: {size: 64, levels: 2, retrain_epochs: 0,
+             learning_rate: 1.0, early_stop: True, device: CPU}
+gridsearch_qhdc_args: {size: [32, 64], levels: [2, 4]}

@@ -7,7 +7,7 @@ qbiocode.utils.qutils module
 .. currentmodule:: qbiocode.utils.qutils
 
 .. automodule:: qbiocode.utils.qutils
-    :members: SUPPORTED_ENTANGLEMENTS, SUPPORTED_FEATURE_MAPS, SUPPORTED_OPTIMIZERS, execute_circuit, get_ansatz, get_backend_session, get_estimator, get_feature_map, get_observable, get_optimizer, get_sampler, retrieve_probabilities, transpile_circuit, unit_coefficient_data_map
+    :members: BACKEND_ALIASES, EXTRA_QUBIT_FEATURE_MAPS, HEISENBERG_SEED, HEISENBERG_TIME, SUPPORTED_ENTANGLEMENTS, SUPPORTED_FEATURE_MAPS, SUPPORTED_OPTIMIZERS, SUPPORTED_SIM_METHODS, apply_bandwidth, dataset_fingerprint, execute_circuit, feature_map_width, get_ansatz, get_backend_session, get_estimator, get_feature_map, get_observable, get_optimizer, get_sampler, heisenberg_feature_map, normalize_backend, require_one_qubit_per_feature, rescale_to_range, resolve_input_range, retrieve_probabilities, transpile_circuit, unit_coefficient_data_map
     :undoc-members:
     :show-inheritance:
     :member-order: bysource
@@ -20,7 +20,10 @@ qbiocode.utils.qutils module
     .. autosummary::
         :nosignatures:
 
+        apply_bandwidth
+        dataset_fingerprint
         execute_circuit
+        feature_map_width
         get_ansatz
         get_backend_session
         get_estimator
@@ -28,6 +31,11 @@ qbiocode.utils.qutils module
         get_observable
         get_optimizer
         get_sampler
+        heisenberg_feature_map
+        normalize_backend
+        require_one_qubit_per_feature
+        rescale_to_range
+        resolve_input_range
         retrieve_probabilities
         transpile_circuit
         unit_coefficient_data_map

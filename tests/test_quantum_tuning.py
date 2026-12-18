@@ -81,6 +81,7 @@ BLOCKS = [
     ("qnn", {"encoding": ["Z"], "reps": [1], "maxiter": [10, 20]}),
     ("pqk", {"encoding": ["Z", "ZZ"], "reps": [1]}),
     ("qpl", {"encoding": ["Z"], "reps": [1, 2]}),
+    ("qelm", {"encoding": ["Z"], "reps": [1], "reservoir_reps": [0, 1]}),
 ]
 
 
@@ -297,7 +298,7 @@ class TestTheSearchItself:
             seen.append((len(Xa), len(Xb)))
             import pandas as pd
 
-            return pd.DataFrame({"results_spy": [{"accuracy": 0.5, "time": 0.0}]})
+            return pd.DataFrame({"results_spy": [{"accuracy": 0.5, "balanced_accuracy": 0.5, "time": 0.0}]})
 
         run_function_study(
             spy,

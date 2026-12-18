@@ -19,6 +19,20 @@ Learn how to generate synthetic datasets for testing and benchmarking quantum ma
 
 <a href="tutorials/Artificial_data_generation/example_data_generation.html">📓 <strong>View Tutorial Notebook</strong></a>
 
+#### Downloading Real Corpora - PMLB, libsvm and MoleculeNet
+
+Three notebooks fetch third-party benchmark data and put it in the shape QProfiler reads. They **download and verify only** — the curation that turns a download into a benchmark dataset is a script, so that the featurisation, the de-duplication policy and every seed end up recorded in a `meta.yaml` a result can be traced to.
+
+<a href="tutorials/Artificial_data_generation/download_pmlb_for_qprofiler.html">📓 <strong>PMLB</strong></a> ·
+<a href="tutorials/Artificial_data_generation/download_libsvm_for_qprofiler.html">📓 <strong>libsvm</strong></a> ·
+<a href="tutorials/Artificial_data_generation/download_moleculenet_for_qprofiler.html">📓 <strong>MoleculeNet (RDKit)</strong></a>
+
+**What You'll Learn:**
+- Filter a dataset catalogue to the benchmark's criteria (binary, 50–2,000 samples, no deprecated entries)
+- Record the sha256 of every download, the only pin on sources that are not versioned upstream
+- Find the usable binary endpoints of a multi-task molecular table, and read its missing-value counts
+- Hand off to `benchmark/curate_molnet.py`, and from there to {ref}`the benchmark pipeline <bench-molnet>`
+
 ---
 
 ### 2. QProfiler - Automated ML Model Benchmarking
@@ -336,13 +350,39 @@ Run the two classical learners added alongside XGBoost, and see the three ways t
 - In-context learning: a frozen pretrained model whose `fit` only memorises rows, so no hyperparameter changes its capacity
 - Configuration validity that depends on a derived default rather than on what you wrote
 - Optional extras with a manual gate, and why such a model cannot be a base dependency
-- TabPFN's fixed ceilings: 10 classes (unwaivable), 50,000 rows, 2,000 features
+- TabPFN's fixed ceilings: 10 classes (unwaivable), 50,000 rows, and 500 features on the pinned `v2` checkpoint (2,000 on `v2.5`)
+
+---
+
+### 10. Simulated Quantum Datasets in QProfiler
+
+Generate all five families of simulated quantum classification data -- ground-state observable learning, time evolution, Hamiltonian learning, quantum-circuit labels and an engineered kernel -- and benchmark them with QProfiler. Every family is binary by construction with the label in the last column, so they drop into the benchmark beside the classical artificial data with no adapter.
+
+<a href="tutorials/Quantum_Data/quantum_datasets_qprofiler.html">📓 <strong>View Tutorial Notebook</strong></a>
+
+**What You'll Learn:**
+- Verify the simulator with `run_selftest` before trusting a single generated label
+- Generate each family through `qbc.generate_data`, where `dim` is the qubit count and everything family-specific travels in one `quantum_args` dict
+- Read the `x_view` / `phi_view` / `meta` layout, and why `folder_path` must name one view directory rather than the parent
+- Use the two shipped configs, `config_qdata_xview.yaml` and `config_qdata_encoded.yaml`, and why they differ in exactly one key
+- Align a quantum learner's feature map with the encoder that generated the labels -- and see why a `reps` mismatch alone is enough to lose the effect
+- Check that QProfiler's `# Features` equals the qubit count, the cheapest test that the ingestion is correct
+
+**Key Concepts:**
+- Controls as first-class datasets: a negative control (`gs --label sparse`), an alignment control (`ql --encoding evo`) and a positive control (`eng`)
+- Difficulty ladders: `te`'s Walsh-Hadamard effective degree grows with the evolution time, so accuracy should fall monotonically along `taus`
+- Audit triggers -- per-family results that mean the pipeline is wrong rather than that something was discovered
+- Why features in [0, 1] must reach the encoder unscaled when an encoder defined the label
+- What these datasets do **not** show: they are classically simulated, so none of it is evidence of quantum advantage
 
 ```{toctree}
 :hidden:
 :maxdepth: 1
 
 Artificial Data Generation <tutorials/Artificial_data_generation/example_data_generation>
+Download MoleculeNet (RDKit) <tutorials/Artificial_data_generation/download_moleculenet_for_qprofiler>
+Download PMLB <tutorials/Artificial_data_generation/download_pmlb_for_qprofiler>
+Download libsvm <tutorials/Artificial_data_generation/download_libsvm_for_qprofiler>
 Single-Cell Preprocessing & QC <tutorials/Preprocessing/sc-qc>
 QProfiler <tutorials/QProfiler/example_qprofiler>
 QProfiler on Single-Cell Data <tutorials/QProfiler/sc_binary_qprofiler>
@@ -351,10 +391,14 @@ QuVINE - Getting Started <tutorials/QuVINE/example_quvine>
 QuVINE on Single-Cell Data <tutorials/QuVINE/quvine_sc_cd4_vs_cd8>
 QuVINE on T vs. Monocyte <tutorials/QuVINE/quvine_sc_t_vs_mono>
 QuVINE Embeddings in QProfiler <tutorials/QProfiler/sc_binary_quvine_2x2_qprofiler>
+Simulator Selection for Projections <tutorials/MPS_vs_Statevector_Scaling>
+MPS vs Statevector in QProfiler <tutorials/QProfiler/qprofiler_mps_head_to_head>
+Quantum vs Classical Baselines <tutorials/QProfiler/quantum_vs_classical_baseline>
 Quantum Ensemble Learning <tutorials/QEnsemble/QEnsemble_example_blobs>
 QSage <tutorials/QSage/qsage>
 Quantum Projection Learning <tutorials/Quantum_Projection_Learning/QPL_example>
 PQK on Ovarian Cancer <tutorials/PQK - OV>
 Hyperparameter Tuning: Optuna vs Grid Search <tutorials/Hyperparameter_Tuning/optuna_vs_gridsearch>
 CatBoost and TabPFN <tutorials/CatBoost_and_TabPFN/catboost_and_tabpfn>
+Simulated Quantum Datasets <tutorials/Quantum_Data/quantum_datasets_qprofiler>
 ```

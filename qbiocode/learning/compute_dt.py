@@ -2,13 +2,12 @@
 
 import time
 
-from sklearn.model_selection import GridSearchCV
 from sklearn.multiclass import OneVsOneClassifier, OneVsRestClassifier
 from sklearn.tree import DecisionTreeClassifier
 
 # ====== Additional local imports ======
-from qbiocode.learning._grid import build_param_grid
-from qbiocode.learning._tuning import build_search_space, run_study
+from qbiocode.learning._tuning import search_hyperparameters, tuning_scorer
+from qbiocode.learning.compute_fold import estimator_param_names, fold_fixed
 from qbiocode.evaluation.model_evaluation import extract_binary_scores, modeleval
 
 # ====== Scikit-learn imports ======
@@ -124,6 +123,7 @@ def compute_dt_opt(
     model="Decision Tree",
     cv=5,
     criterion=None,
+    splitter=None,
     max_depth=None,
     min_samples_split=None,
     min_samples_leaf=None,
@@ -132,6 +132,8 @@ def compute_dt_opt(
     *,
     tuner="optuna",
     n_trials=50,
+    validation=None,
+    default_params=None,
 ):
     """This function also generates a model using a Decision Tree (DT) Classifier method as implemented in
     `scikit-learn <https://scikit-learn.org/stable/modules/generated/sklearn.tree.DecisionTreeClassifier.html>`__.
@@ -154,6 +156,12 @@ def compute_dt_opt(
         model (str): Name of the model being used, default is 'Decision Tree'.
         cv (int): Number of cross-validation folds. Default is 5.
         criterion (list): List of criteria to consider for splitting. Default is empty list.
+        splitter (list): Strategies to consider for choosing the split at each node,
+            ``'best'`` or ``'random'``. Default is empty list. Accepted here as well as in
+            :func:`compute_dt` because ``model_run`` splats whichever block applies into
+            whichever twin runs, so a name only one twin takes is a ``TypeError`` raised
+            inside a joblib worker -- which, because the delayed list is built before
+            Parallel starts, takes down every model in the run rather than just this one.
         max_depth (list): List of maximum depths to consider. Default is empty list.
         min_samples_split (list): List of minimum samples required to split an internal node. Default is empty list.
         min_samples_leaf (list): List of minimum samples required to be at a leaf node. Default is empty list.
@@ -168,6 +176,13 @@ def compute_dt_opt(
             automatically when the configured values describe fewer distinct
             combinations than that, so a small block does not re-evaluate the same
             models.
+        validation (ValidationSplit or None): ``split_mode: manifest``: every trial is
+            one fit on ``validation.X_fit`` scored on ``validation.X_val``, and the
+            unsearched keys of ``default_params`` are fixed for the trials and the refit
+            (see :func:`qbiocode.learning.compute_fold.fold_fixed`). None (the default)
+            is the cross-validated search, unchanged.
+        default_params (dict or None): The arm's default config, enqueued as trial 0.
+
     Returns:
         modeleval (dict): A dictionary containing the evaluation metrics, best parameters, and time taken for training and validation.
     """
@@ -178,35 +193,32 @@ def compute_dt_opt(
     # `[]` default; see qbiocode.learning._grid.
     candidates = {
         "criterion": criterion,
+        "splitter": splitter,
         "max_depth": max_depth,
         "min_samples_split": min_samples_split,
         "min_samples_leaf": min_samples_leaf,
         "max_features": max_features,
     }
-    # Optuna by default; the exhaustive grid stays reachable so a number published
-    # against it can still be reproduced. Both engines are handed the same
-    # `candidates`, so switching `tuner` never changes *which* hyperparameters are
-    # searched -- only how the search spends its fits.
-    if tuner == "grid":
-        search = GridSearchCV(
-            DecisionTreeClassifier(random_state=random_state),
-            param_grid=build_param_grid("dt", candidates),
-            cv=cv,
-        )
-        search.fit(X_train, y_train)
-        best_params = search.best_params_
-    else:
-        best_params = run_study(
-            DecisionTreeClassifier,
-            build_search_space("dt", candidates),
-            X_train,
-            y_train,
-            cv=cv,
-            n_trials=n_trials,
-            seed=random_state,
-            fixed={"random_state": random_state},
-        )
-    best_dt = DecisionTreeClassifier(**best_params, random_state=random_state)
+    fixed = {"random_state": random_state}
+    if validation is not None:
+        fixed = fold_fixed("dt", candidates, default_params,
+                           estimator_param_names(DecisionTreeClassifier), fixed)
+    best_params = search_hyperparameters(
+        "dt",
+        DecisionTreeClassifier,
+        candidates,
+        X_train,
+        y_train,
+        cv=cv,
+        tuner=tuner,
+        scoring=tuning_scorer(args),
+        n_trials=n_trials,
+        seed=random_state,
+        fixed=fixed,
+        validation=validation,
+        default_params=default_params,
+    )
+    best_dt = DecisionTreeClassifier(**best_params, **fixed)
     best_dt.fit(X_train, y_train)
 
     # Make predictions and calculate accuracy

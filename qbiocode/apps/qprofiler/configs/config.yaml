@@ -8,10 +8,21 @@ folder_path: 'tutorial_test_data/lower_dim_datasets'
 file_dataset: 'ALL'
 # or use a list as below, to only select a few datasets
 # file_dataset: ['file1', 'file2', 'file3', etc]
+#
+# Input datasets may be .csv or .parquet, named with the extension; the reader is chosen
+# from it and the two are interchangeable here. 'ALL' discovers both. The same data in
+# either format gives the same features, labels, splits and scores.
+#   file_dataset: 'dataset.parquet'
+#   file_dataset: ['a.csv', 'b.parquet']
+# Parquet needs an engine:  pip install "qbiocode[parquet]"
+# A .csv needs nothing extra. Any other extension is refused, naming what is accepted.
+# (QBioCode's own OUTPUT tables -- ModelResults.csv, RawDataEvaluation.csv -- stay CSV.)
 
-# Set to True if your CSV files have row names in the first column
+# Set to True if your dataset files have row names in the first column
 # If True, the first column will be used as index and excluded from features
 # If False (default), all columns except the last are treated as features
+# For a .parquet that already carries a real index, that index IS the row names and no
+# column is promoted -- so an indexed Parquet file keeps all of its features.
 index_col: False
 
 # choose a backend for the QML methods
@@ -37,14 +48,85 @@ n_jobs: 10
 # select the embedding method for reducing dimensionality (number of features) in your data set
 # this always needs to be a list! even if you only want to use one embedding method, it still needs to be in a list.
 # embeddings: ['none']
-embeddings: ['pca', 'nmf', 'none']
+embeddings: ['pca', 'umap', 'none']
+
+# Embeddings are applied only to a dataset with MORE than this many features. Below that
+# width a feature reduction mostly costs information without buying anything: every
+# quantum learner here encodes one qubit per feature, so 18 features is a circuit these
+# models handle directly, and reducing to n_components first discards most of the problem
+# and then reports the models' scores on what is left.
+#
+# When a dataset is too narrow, the whole 'embeddings' list above collapses to a single
+# 'none' pass -- not one no-op pass per name, which would fit every model several times on
+# identical data and label the rows with a reduction that did not happen. The log says
+# which embeddings were skipped.
+#
+# Set 0 to apply every requested embedding whatever the feature count. Omit the key for
+# the default of 18.
+#
+# 19, not the default 18, because the gate is strictly `n_features > embedding_min_features`
+# and this sweep's rule is "a dataset with FEWER THAN 20 features runs unembedded". At 18 a
+# 19-feature dataset would still be embedded, one short of the intended boundary. At 19 the
+# widths that collapse to 'none' are exactly 1..19 and the widths that embed are exactly
+# >= 20, which is also the statevector/MPS-simulable range the 'none' arm exists to cover.
+embedding_min_features: 19
 
 # number of dimensions (features) to embed (reduce) your data down to
 n_components: 3
 
+# null: each run computes its own embeddings. An absolute directory: every embedding but
+# 'none' is read from <dir>/emb_<dataset>_<embedding>_<n_components>_<split>.npz and never
+# computed. The files are written beforehand by
+#   python -m qbiocode.apps.qprofiler.embedding_cache <this config> [more configs]
+# Use it when one experiment runs as several jobs that must score their models on the same
+# features. Seeded UMAP is reproducible on one CPU type but not across CPU types, so jobs
+# that compute it on different cluster hosts disagree. A run whose file is missing, or was
+# written under other split, scaling or embedding settings, stops before fitting anything.
+embedding_cache: null
+
+# Resume instead of recomputing. false (the default): every (embedding, split, model) cell
+# is computed. true: the cells an earlier run of THIS config already wrote are read from
+# the other run directories beside this one -- their rows are copied into this run's
+# ModelResults.csv verbatim, their oof/, trials/ and val_predictions/ rows are carried
+# across, and only the missing models are fitted. An absolute directory looks there instead.
+#
+# Use it when a job was killed at its scheduler wall: a resubmit otherwise starts a new run
+# directory at the first split and throws away the passes that had finished, so a config
+# needing two walls never finishes however often it is resubmitted. On the quantum arms one
+# pass is hours.
+#
+# What it does NOT check is that the earlier run used the same settings; nothing ties a run
+# directory to this config but its name. Under split_mode: manifest the rows carry
+# dataset_sha256 and manifest_sha256 and those ARE checked, so a dataset or a frozen split
+# changing under a resume is refused and named in the log. In internal mode there is nothing
+# comparable to compare, so delete the old run directories rather than resume across an edit
+# to this file. Every adopted row's source is recorded in adopted.csv.
+# See qbiocode.apps.qprofiler.resume.
+skip_existing: false
+
 # ML models to generate
 # parameters to use for each ML method are listed further down in this file
-model: ['svc', 'dt', 'lr', 'nb', 'rf', 'mlp', 'qsvc', 'vqc', 'qnn', 'pqk']
+# 9 classical + 4 quantum. One representative per classical family: linear (lr),
+# margin (svc), kernel-free probabilistic (nb), single tree (dt), bagged trees (rf),
+# boosted trees in two flavours (xgb, catboost), neural (mlp), and a pretrained tabular
+# transformer that does no gradient training at all (tabpfn).
+#
+# 'qpl' is deliberately absent: it is a classical head on a quantum kernel, so it
+# duplicates 'pqk' plus an arm already represented on the classical side. 'qensemble' is
+# absent because it is not in compute_ml_dict at all, and two of its three sampling modes
+# build a circuit with no controlled operations (both pinned as strict xfails).
+#
+# 'qelm' is absent for now for a different reason: it is a NEW arm whose question is still
+# open -- whether a random quantum reservoir carries predictive information the pqk
+# projection does not. Add it to this list to answer that; see qelm_args below, and run it
+# alongside 'pqk' so the comparison is on identical inputs. Unlike 'qpl' it is not a
+# duplicate of anything here: its representation and its readout are both different.
+#
+# 'vqc' and 'qnn' are BOTH kept on purpose, even though they are the same variational
+# model differing only in primitive (sampler vs estimator). Whether that difference is
+# visible in the scores is an open question this sweep answers rather than assumes; drop
+# one once the pilot shows their rows agree.
+model: ['lr', 'svc', 'nb', 'dt', 'rf', 'xgb', 'catboost', 'mlp', 'tabpfn', 'qsvc', 'pqk', 'qnn', 'vqc']
 
 average: 'weighted'
 multi_class: 'raise'
@@ -57,8 +139,16 @@ shots: 1024
 # this sets the level of error mitigation for the QML methods (ranges from 1-3)
 resil_level: 1
 
-# set the ratio of train:test the data is split into, in this case 70:30
-test_size: 0.3
+# set the ratio of train:test the data is split into, in this case 79:21
+#
+# 0.21, not 0.30. The per-dataset verdict in qbiocode.utils.fair_selection uses the
+# Nadeau & Bengio (2003) corrected resampled t-test, whose standard error floors at
+# s * sqrt(test_size / (1 - test_size)) no matter how many iterations are run. At this
+# protocol's noise level that floor puts the CI half-width at 0.0343 for test_size 0.30
+# and 0.0270 for 0.21, so an epsilon of 0.027 is UNREACHABLE at 0.30 -- every dataset
+# would come back 'inconclusive' by construction. 0.21 is the widest test split at which
+# a per-dataset unequivocal win is attainable at all.
+test_size: 0.21
 
 # Enable stratified sampling to maintain class distribution in train/test splits
 # Set to ['y'] to enable stratification, or [] to disable
@@ -68,8 +158,49 @@ stratify: ['y']
 # Enable feature scaling (MinMaxScaler)
 scaling: ['True']
 
+# ---------------------------------------------------------------------------
+# Feature selection: keep a subset of the ORIGINAL columns, before scaling
+# ---------------------------------------------------------------------------
+# Off by default, and a run that leaves it off behaves exactly as before -- its
+# embedding-cache spec is unchanged, so files cached by an earlier sweep still serve it.
+#
+# This is a different operation from `embeddings` and answers a different question. A
+# variance filter keeps real columns, so the result is still the measured quantity (a
+# gene's expression); PCA and UMAP return linear combinations, which are not. On wide
+# data -- RNA-seq at ~20k genes is the case this was added for -- both apply: select to
+# n_features, then embed what survives down to n_components.
+#
+#   method      'none' (default) or 'variance'. 'variance' ranks columns by their
+#               variance on the training side and keeps the top n_features.
+#   n_features  how many columns to keep. Required for a real method, and deliberately
+#               not defaulted: it decides how many columns reach the embedding and, on a
+#               dataset narrow enough to skip embedding, how many QUBITS a circuit uses.
+#               A cap, not a demand -- a dataset narrower than this is kept whole.
+#   fit_scope   'train_fold' only. The selection is fitted on the training side of each
+#               split and applied to the held-out side, exactly as the scaler and the
+#               embedding are. There is no option to fit it on the whole file: that
+#               would rank columns using the rows every arm is then scored on.
+#
+# Two consequences worth knowing before turning it on:
+#
+#   * The selection runs on the RAW values, BEFORE scaling. It has to: `scaling: True`
+#     resolves to MinMaxScaler, which divides each column by its own range, and a
+#     variance ranking taken after that is a statement about where a column's extremes
+#     sit rather than about its spread.
+#   * The kept columns differ between splits, and between the tuning and final stages of
+#     one split, because each is fitted on different rows. That is correct, not a
+#     defect -- but it means "which columns did this fold use" is answerable only from
+#     the recorded indices, not from this config.
+#
+# feature_selection:
+#   method: variance
+#   n_features: 5000
+#   fit_scope: train_fold
+
 # this turns on hyperparameter tuning for the CML methods
-grid_search: False
+# On, and paired with tune_quantum below: tuning classical while leaving quantum untuned
+# is the confound this sweep exists to avoid.
+grid_search: True
 
 # Which search to run when grid_search is on.
 #   optuna -- sample n_trials configurations with Optuna's TPE sampler (default)
@@ -80,11 +211,73 @@ tuner: optuna
 # describe fewer distinct combinations than this. Ignored when tuner: grid.
 n_trials: 50
 
-# Also tune the QUANTUM models (qsvc, vqc, qnn, pqk, qpl). Off by default: each trial
-# is a quantum fit, so this multiplies their cost by n_trials_quantum. Needs a
-# gridsearch_<model>_args block for every quantum model in `model` above.
-tune_quantum: False
-n_trials_quantum: 10
+# What every tuner (classical and quantum) selects hyperparameters on: accuracy,
+# balanced_accuracy (default), mcc or f1_score. The pilot10 runs tuned on accuracy; set
+# accuracy to reproduce them. Frozen quantum params from before this key count as
+# accuracy-tuned, so under any other metric they are retuned rather than reused.
+tuning_metric: balanced_accuracy
+
+# Also tune the QUANTUM models (qsvc, vqc, qnn, pqk, qpl, qelm). ON here, which is a change:
+# leaving it off while grid_search tunes the classical side is the confound the comment
+# above describes, so the benchmark pays for it deliberately. It is not free -- each
+# trial is a quantum fit, so the quantum arms' cost goes up by n_trials_quantum, and the
+# freeze switch below is what makes that affordable. Needs a gridsearch_<model>_args
+# block for every quantum model in `model` above.
+#
+# The KEY's own default, when absent from args entirely, is still off -- that is what the
+# tests and docs mean by "the documented default", and it is why anything that needs an
+# untuned quantum row must set it False explicitly rather than relying on this file.
+tune_quantum: True
+n_trials_quantum: 32
+
+# Search each quantum arm ONCE, on iteration 0, and reuse that configuration for the
+# remaining iterations. Turns the cost of tune_quantum from `iter * n_trials_quantum`
+# fits per arm into `n_trials_quantum + (iter - 1)` -- at iter: 5 and
+# n_trials_quantum: 32, from 160 quantum fits to 36.
+#
+#   False (the key's own default) -- regular: every split searches its own projection
+#       split 1 -> optimise projection -> evaluate
+#       split 2 -> optimise projection -> evaluate
+#   True  (this file) -- fast: search on split 1, reuse for the rest
+#       split 1 -> optimise projection -> evaluate
+#       split 2 -> reuse split 1's projection params -> evaluate
+#
+# It freezes the PROJECTION only -- encoding, reps, entanglement, data_map, bandwidth,
+# and for qelm also reservoir_reps and the pool settings.
+# For pqk and qpl the downstream classical model(s) fitted on the projection keep their
+# own RandomizedSearchCV, which still runs independently on EVERY split: split 2 reuses
+# split 1's feature map, projects its own rows through it, and then tunes its own SVC/RF.
+# Freezing those too would save almost nothing (they are cheap fits on an already-
+# projected matrix) and would report a head fitted at another split's hyperparameters.
+# The same holds for qelm's ridge penalty, which each split re-selects by GCV on its own
+# projected rows. Note that qelm_reservoir_seed is NOT part of this: it is not searched
+# in the first place, so every split of every arm uses the same reservoir either way.
+# Within a split, qpl still computes the projection once and shares it across every
+# model in qpl_args.classical_models, in both modes.
+#
+# It is not a free lunch, and the bias is OPTIMISTIC for the frozen (quantum) arm, not a
+# handicap. The resamples are overlapping random holdouts: in the pilot, 73-87% of a
+# later iteration's test rows were training rows of iteration 0, the rows the frozen
+# configuration was searched on. The classical side re-searches every iteration, so its
+# test rows never influenced its own selection. The measured effect was small (a
+# difference-in-differences of about -0.02 balanced accuracy, not significant), but a
+# quantum win under this setting is NOT a lower bound. Confirmatory runs should set this
+# to False or use disjoint-fold splits; do not describe the protocol as symmetric.
+#
+# Cached as one JSON file per (dataset, embedding, n_components, model) under
+# quantum_param_dir. Editing a gridsearch_<model>_args block invalidates the cache for
+# that model automatically. Delete the directory to force a fresh search.
+#
+# SET THIS TO False to study how STABLE the selected quantum configuration is across
+# splits. With it True the search runs once and every later split reports the same
+# `selected_bandwidth`/`selected_encoding`/..., so there is nothing to measure -- the
+# agreement is the freeze, not a property of the data. With it False each split searches
+# its own training rows independently and the `selected_*` columns become comparable
+# observations. It costs one search per split instead of one per arm (at iter: 5,
+# five times the quantum fits), which is why this file leaves it True for the sweep's
+# cost model; a stability run should override it.
+freeze_quantum_params: True
+quantum_param_dir: quantum_tuned_params
 
 # Fraction of the training data held out to score each quantum candidate on. Quantum
 # candidates are scored on one stratified holdout rather than k folds, because a
@@ -99,9 +292,49 @@ NN_depth: 1
 # For each split, models are generated for every model-embedding combination specified above.
 iter: 2
 
+# Where the outer splits come from.
+#   internal -- (default) QProfiler draws `iter` train/test splits itself, at seed + iter,
+#               with test_size and stratify above. Nothing below applies.
+#   manifest -- the splits are read from a frozen manifest per dataset, written by
+#               benchmark/make_splits.py: stratified k-fold x R repeats, and for each
+#               outer fold the validation rows ("next_fold": the next fold's test rows).
+#               Every model is tuned inside every outer fold with the same n_trials
+#               (trial 0 = the <model>_args defaults), each trial fit on the fit rows
+#               (training fold minus validation) and scored on the validation rows with
+#               tuning_metric; the best configuration is refit on the whole training fold
+#               and scored once on the test fold. Scaler and embedding are fitted on the
+#               fit rows for the trials and on the training fold for the refit. Needs
+#               grid_search: True, tune_quantum: True (with quantum models),
+#               freeze_quantum_params: False and tuner: optuna; iter, test_size, stratify,
+#               cross_validation and validation_split are not used. The dataset CSV must be
+#               the file the manifest was computed from (sha256 and row count are checked).
+#               Rows gain the protocol columns (qbiocode.evaluation.protocol.PROTOCOL_COLUMNS:
+#               repeat, fold, manifest and dataset sha256, seeds, host, cpu_model,
+#               lsf_jobid), and each pass writes oof/, trials/ and val_predictions/ CSVs
+#               beside results.pkl. RawDataEvaluation.csv is still computed on all rows
+#               (dataset-level features).
+split_mode: internal
+# manifest mode: directory holding one <dataset stem>.json manifest per dataset.
+split_dir: null
+# manifest mode: which outer splits this run executes -- 'all', or one or a list of
+# 1-based global iterations (repeat * k + fold + 1), e.g. [3] for one LSF job per fold.
+splits: all
+
 # Begin function arguments
 # Each CML method takes a tuned set of arguments (gridsearch_<method>_args) as well as
 # a standard set (<method>_args), the latter usually the same values but not as lists.
+#
+# !!! WITH TUNING ON -- grid_search: True, and tune_quantum: True for a quantum model --
+# !!! AND split_mode: internal (this file's), A MODEL'S <method>_args BLOCK IS NOT READ.
+# !!! Every trial and the final refit use gridsearch_<method>_args alone, so a setting
+# !!! written only in <method>_args is SILENTLY IGNORED: no error, no warning.
+# !!! To fix a value while tuning, write it in the gridsearch block as a one-value list
+# !!! (thread_count: [1]). Under split_mode: manifest the block IS read: searched names
+# !!! are trial 0, other keys are fixed for every trial and the refit.
+# !!! qpl_args.classical_models and .classical_models_args are read in both modes: they
+# !!! select which downstream models QPL runs and how each is searched, which is not a
+# !!! candidate value to tune.
+#
 # A tuned argument may be written either way:
 #   a list  -- ['linear', 'rbf']        one of these values is chosen
 #   a range -- {low: 0.001, high: 100}  sampled continuously; add log: true for a
@@ -190,6 +423,27 @@ gridsearch_mlp_args: {'hidden_layer_sizes': [[20,],[50,],[100,]],
                       }
 
 
+# begin XGBoost arguments
+# The keys are exactly the ones compute_xgb accepts; anything else in this block is
+# ignored with a log line rather than passed through, so a typo here is silent.
+# compute_xgb wraps XGBClassifier in OneVsOneClassifier, which is a no-op on the binary
+# targets this corpus is made of.
+xgb_args: {'n_estimators': 200,
+           'max_depth': 6,
+           'learning_rate': 0.1,
+           'subsample': 0.8,
+           'colsample_bytree': 0.8,
+           'min_child_weight': 1,
+           }
+
+gridsearch_xgb_args: {'n_estimators': [100, 200, 400],
+                      'max_depth': [3, 6, 9],
+                      'learning_rate': {low: 1.0e-2, high: 3.0e-1, log: true},
+                      'subsample': {low: 0.6, high: 1.0},
+                      'colsample_bytree': {low: 0.6, high: 1.0},
+                      'min_child_weight': [1, 3, 5],
+                      }
+
 # begin CatBoost arguments
 # Any parameter left out below is left at CatBoost's own default. That is not the same
 # as writing the documented default in: CatBoost derives several defaults from the data
@@ -255,6 +509,9 @@ gridsearch_tabpfn_args: {'model_version': 'v2',
 
 
 #### Begin QML function parameters
+# !!! The tuning warning above applies here too: with tune_quantum: True and
+# !!! split_mode: internal these <model>_args blocks are not read
+# !!! (qpl_args.classical_models and .classical_models_args excepted).
 
 # Begin QNN arguments
 # add SPSA
@@ -294,7 +551,126 @@ pqk_args: {'encoding': ZZ,
            'primitive': 'estimator',
            'reps': 4
            }
-           
+# Begin QPL arguments
+# QPL is the generalised PQK: the same quantum projection, then a CONFIGURABLE set of
+# downstream classical models instead of PQK's single fixed SVC. The projection keys
+# below mirror pqk_args; the two selection keys are QPL's own.
+#
+# 'qpl' is not in the `model` list above (see the note there), so this block documents
+# the keys rather than driving this sweep. Add 'qpl' to `model` to use it.
+#
+# classical_models -- which downstream models to fit on the projection. One name or
+# several; each gets its own results row, named <projection>_<model>: 'qpl_svc',
+# 'qpl_rf', 'qpl_tabpfn'. The projection is computed ONCE and reused by all of them, so
+# adding a model costs one classical search, not another projection. Defaults to
+# ['rf', 'mlp', 'svc', 'lr', 'xgb', 'catboost']. 'tabpfn' is selectable but not a
+# default: it needs the optional [tabpfn] extra. Both spellings work:
+#   classical_models: ['svc', 'rf']   -- several
+#   classical_models: svc             -- one
+#
+# Every downstream model is hyperparameter-tuned over its OWN grid inside each QPL fit,
+# whether or not tune_quantum is on. Those two optimisations are separate and stack:
+# gridsearch_qpl_args (below) searches the PROJECTION, while each model's own search
+# tunes that DOWNSTREAM MODEL. TabPFN is the one exception and has no search -- its
+# weights are pretrained and frozen, so it exposes inference settings rather than
+# training hyperparameters.
+#
+# classical_models_args -- optional per-model overrides, {model: {...}}. For a searched
+# model the mapping REPLACES that model's default grid and is validated exactly as a
+# gridsearch_<model>_args block is, so every entry must be a list of values (or a bare
+# scalar); a {low, high} range is Optuna-only syntax and is refused here. For 'tabpfn',
+# which has no grid, the mapping is its constructor settings. A model not named keeps
+# its default grid, so omitting this key entirely is the shipped behaviour.
+#
+# Both keys are read whether tuning is on or off (see the warning block above).
+qpl_args: {'encoding': ZZ,
+           'entanglement': 'pairwise',
+           'primitive': 'estimator',
+           'reps': 4,
+           'classical_models': ['rf', 'mlp', 'svc', 'lr', 'xgb', 'catboost'],
+           # 'classical_models_args': {'svc': {'C': [0.1, 1, 10], 'kernel': ['rbf']},
+           #                           'tabpfn': {'n_estimators': 4}},
+           }
+
+# Begin QELM arguments
+# QELM is a quantum extreme learning machine: the data feature map followed by a FIXED
+# RANDOM reservoir, then a configurable number of Pauli expectation values, then a ridge
+# readout solved in closed form.
+#
+#     x -> feature map -> reservoir (fixed, untrained) -> F observables -> ridge
+#
+# It differs from pqk/qpl in two ways that matter. The circuit carries an extra random
+# layer that is never trained and never tuned, and the head is as WEAK as possible --
+# one least-squares solve instead of pqk's 200 SVC fits. That is deliberate: a win for a
+# strong head may be the head extracting from an ordinary representation, whereas a ridge
+# on random features can only do well if the representation itself carries the signal.
+#
+# 'qelm' is not in the `model` list above, like 'qpl'; add it there to run it.
+#
+# THE ABLATION. reservoir_reps: 0 builds no reservoir at all, and with measurement: 'xyz'
+# the features are then EXACTLY pqk's projection (bit-identical, pinned by
+# tests/test_qelm_features.py). So three runs separate the two effects:
+#     reservoir_reps: 0  + ridge   -- pqk's representation, weak readout
+#     pqk                          -- pqk's representation, strong readout
+#     reservoir_reps: 1+ + ridge   -- reservoir representation, weak readout
+# Comparing only the outer two would confound the readout with the reservoir.
+#
+# measurement -- which observables are read off the state:
+#     'xyz'           <X>, <Y>, <Z> per qubit: 3n features. pqk's pool and its order.
+#     'xyz+zz'        the above plus <Z_k Z_k+1> along the chain: 4n-1 features.
+#     'random_pauli'  n_features distinct Paulis drawn from the seeded pool. The only
+#                     pool whose WIDTH IS FREE, so the only one n_features applies to.
+#
+# n_features -- read by 'random_pauli' only; the structured pools fix their own width and
+# REJECT it. An int is a count; a FLOAT IS A MULTIPLE of the qubit count (3.0 on 8
+# features means 24). Prefer the float: an absolute count cannot mean the same thing
+# across datasets of different widths, and n_components: 3 cannot yield 36 observables.
+#
+# alpha -- the ridge penalty. Omitted (as here), it is selected inside every fit by
+# generalised cross-validation, which for ridge costs about one fit rather than a search.
+# That is the arm's default and its cost argument; name it only to pin or search it.
+#
+# backend must be 'simulator'. A QELM reads an arbitrary pool of Pauli observables off
+# one state, and the runtime-primitive path pqk and qsvc use is built around the 3n
+# single-qubit groups those models measure. Use projection_backend: 'aer_mps' or
+# 'quimb_mps' for width -- the reservoir is nearest-neighbour by construction, so the
+# MPS bond dimension stays flat in the qubit count (measured: 8 at both 6 and 16 qubits).
+qelm_args: {'encoding': ZZ,
+            'entanglement': 'linear',
+            'primitive': 'estimator',
+            'reps': 2,
+            'reservoir_reps': 1,
+            'measurement': 'xyz',
+            # 'n_features': 3.0,      # 'random_pauli' only; 3.0 = 3 x the qubit count
+            # 'alpha': 1.0,           # omit to let each fit choose by GCV
+            }
+
+# Seeds the reservoir AND the random observable pool. Absent, it falls back to q_seed and
+# then seed, so an ordinary config needs this key only to vary the reservoir independently
+# of the rest of the run.
+#
+# IT IS CONFIGURATION, NOT A HYPERPARAMETER, and naming it in gridsearch_qelm_args is
+# refused rather than ignored. Tuning it would select whichever random draw best suited
+# the validation holdout, so the reported score would be the MAXIMUM OVER n_trials RANDOM
+# RESERVOIRS rather than the performance of one -- a number that looks like a tuned result
+# and is not one. To study reservoir variability, run several configs at different values
+# of this key and report the spread.
+qelm_reservoir_seed: 42
+
+# Optional qHDC learner: install requirements/requirements-qhdc.txt first, then
+# add 'qhdc' to model. Uses these same QProfiler splits and IBM account settings.
+qhdc_args:
+  size: 64
+  levels: 2
+  retrain_epochs: 0
+  learning_rate: 1.0
+  early_stop: True
+  device: CPU
+
+gridsearch_qhdc_args:
+  size: [32, 64]
+  levels: [2, 4]
+
 # set hydra output directories
 hydra:
   run:
@@ -306,10 +682,24 @@ hydra:
 # Same syntax as the classical blocks: a list is a choice, a {low, high} mapping is a
 # range. Keep these small -- every trial is a quantum fit, so the cost is n_trials_quantum
 # times the cost of one ordinary run of that model.
+# bandwidth: the features (in [0, 1]) are multiplied by it before the feature map, the
+# quantum counterpart of an RBF gamma. 1.0 is the unscaled map. It is a TUNED
+# hyperparameter like any other here, searched jointly with encoding/reps/entanglement --
+# which matters, because its optimum depends on the encoding (the kernel_exps studies put
+# it near pi for Z and near pi/32 for ZZ, a 30x difference). qsvc keeps the continuous
+# range below; pqk and qpl use a discrete candidate set, for the reason given there.
+#
+# Every tuned parameter is also reported per row as `selected_<name>`
+# (selected_bandwidth, selected_encoding, selected_reps, selected_entanglement) beside
+# tuning_score and tuning_metric, so the chosen configuration can be compared across
+# splits and datasets without parsing BestParams_Tuned. With
+# freeze_quantum_params: False each split searches independently, which is what makes
+# that comparison meaningful.
 gridsearch_qsvc_args: {'encoding': ['Z', 'ZZ'],
                        'reps': [1, 2],
                        'entanglement': ['linear', 'full'],
-                       'C': {low: 1.0e-2, high: 1.0e+2, log: true}
+                       'C': {low: 1.0e-2, high: 1.0e+2, log: true},
+                       'bandwidth': {low: 0.0982, high: 6.2832, log: true}
                       }
 
 gridsearch_vqc_args: {'encoding': ['Z', 'ZZ'],
@@ -326,12 +716,58 @@ gridsearch_qnn_args: {'encoding': ['Z', 'ZZ'],
                       'maxiter': {low: 50, high: 200}
                      }
 
+# bandwidth as a DISCRETE candidate set rather than a continuous range, for the two
+# projected-kernel models. The six values span the meaningful range and stop at pi: the
+# feature maps apply P(2x) per qubit and features are scaled to [0, 1], so bandwidth=pi
+# puts the data on exactly one full 2*pi rotation, and past it the angles wrap -- two
+# different feature values collide onto one rotation. 1.0 is the current default and is
+# kept so every search includes the configuration earlier results were produced at; the
+# three smallest cover the region the kernel_exps studies found ZZ sensitive in (~pi/32),
+# and pi/2..pi covers Z's (~pi).
+#
+# Discrete rather than a range on purpose: the selected value is then one of six known
+# constants, which is what makes `selected_bandwidth` comparable across splits and
+# datasets. A continuous range proposes a different float every trial, so no two splits
+# can agree and a stability analysis has nothing to count. The space is finite
+# (2 encodings x 2 reps x 2 entanglements x 6 bandwidths = 48), and the tuner caps
+# n_trials at the space size, so a budget above 48 cannot be wasted re-evaluating.
 gridsearch_pqk_args: {'encoding': ['Z', 'ZZ'],
                       'reps': [1, 2],
-                      'entanglement': ['linear', 'full']
+                      'entanglement': ['linear', 'full'],
+                      'bandwidth': [0.0982, 0.3927, 1.0, 1.5708, 2.3562, 3.1416]
                      }
 
 gridsearch_qpl_args: {'encoding': ['Z', 'ZZ'],
                       'reps': [1, 2],
-                      'entanglement': ['linear', 'full']
+                      'entanglement': ['linear', 'full'],
+                      'bandwidth': [0.0982, 0.3927, 1.0, 1.5708, 2.3562, 3.1416]
                      }
+
+# QELM searches the same projection keys as pqk/qpl, plus the two that are its own.
+#
+# reservoir_reps INCLUDES 0 on purpose: that is the pqk-equivalent representation (see
+# qelm_args above), so the tuner decides whether the reservoir earns its depth on this
+# dataset rather than being assumed to. A selected_reservoir_reps of 0 across the splits
+# of a dataset is a real result -- it says the random layer added nothing there.
+#
+# measurement is left FIXED at the value in qelm_args rather than searched. Searching it
+# would let one split pick 'random_pauli' at 24 features and another 'xyz' at 3n, which
+# makes selected_n_features incomparable across splits -- and comparability is the whole
+# point of the selected_* columns. Add it here only for a deliberate one-off sweep.
+#
+# alpha is absent so every fit chooses its own penalty by GCV, which is cheaper than a
+# search and is the arm's defining behaviour. Naming it here would spend trial budget on
+# something the closed form already solves exactly.
+#
+# The space is finite (2 encodings x 2 reps x 2 entanglements x 6 bandwidths x 3 depths
+# = 144) and the tuner caps n_trials at the space size, so a budget above 144 cannot be
+# wasted re-evaluating.
+#
+# qelm_reservoir_seed must NOT appear here; see the note at that key. It is refused with
+# an explanation rather than silently searched.
+gridsearch_qelm_args: {'encoding': ['Z', 'ZZ'],
+                       'reps': [1, 2],
+                       'entanglement': ['linear', 'full'],
+                       'bandwidth': [0.0982, 0.3927, 1.0, 1.5708, 2.3562, 3.1416],
+                       'reservoir_reps': [0, 1, 2]
+                      }

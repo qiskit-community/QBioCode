@@ -44,6 +44,9 @@ def quvine_run(tmp_path_factory):
         tmp_path_factory.mktemp("quvine"),
         [
             f"embeddings=[{METHOD}]",
+            # 5-feature synthetic data, below the embedding_min_features default of
+            # 18; this test is about the QuVINE arm, so it opts out of the threshold.
+            "embedding_min_features=0",
             "model=[lr]",
             "iter=1",
             f"n_components={N_COMPONENTS}",
@@ -60,7 +63,7 @@ class TestTheConfigDrivenPath:
 
     def test_the_embedding_width_is_the_requested_dimension(self, quvine_run):
         """The safety net must deliver exactly ``n_components``, whatever SGNS returned."""
-        assert list(quvine_run["# Features"].unique()) == [N_COMPONENTS]
+        assert list(quvine_run["mfe.nr_attr"].unique()) == [N_COMPONENTS]
 
     @pytest.mark.parametrize("column", METRIC_COLUMNS)
     def test_the_metrics_are_finite(self, quvine_run, column):

@@ -64,14 +64,11 @@ import warnings
 
 import numpy as np
 
-# ====== Scikit-learn imports ======
-
-from sklearn.model_selection import GridSearchCV
-
 # ====== Additional local imports ======
 from qbiocode.evaluation.model_evaluation import extract_binary_scores, modeleval
-from qbiocode.learning._grid import build_param_grid
-from qbiocode.learning._tuning import build_search_space, run_study
+from qbiocode.learning._grid import to_plain
+from qbiocode.learning._tuning import search_hyperparameters, tuning_scorer
+from qbiocode.learning.compute_fold import estimator_param_names, fold_fixed
 
 # ====== Module constants ======
 
@@ -79,6 +76,15 @@ from qbiocode.learning._tuning import build_search_space, run_study
 #: (50_000 and 2_000 as of the v2.5 checkpoints) merely degrade accuracy and can be
 #: waived with ``ignore_pretraining_limits``; this one raises regardless.
 TABPFN_MAX_CLASSES = 10
+
+#: Most input features the PINNED checkpoint (:data:`TABPFN_DEFAULT_VERSION`, v2) accepts
+#: before it raises ``TabPFNValidationError`` -- measured: a 2-RDM projection of an
+#: 11-qubit dataset is 528 features, and every trial raised "Number of features `528` ...
+#: is greater than the maximum number of features `500` officially supported". The
+#: comment above quotes 2_000, which is the v2.5 checkpoints' figure, not v2's. Waivable
+#: with ``ignore_pretraining_limits``, at the cost of running the model on data wider than
+#: anything it was pretrained on.
+TABPFN_MAX_FEATURES = 500
 
 #: Cache for the lazily imported estimator class, so a tuned run importing it once per
 #: trial does not re-enter the import machinery on every one.
@@ -89,14 +95,14 @@ _TABPFN_CLASSIFIER = None
 #: TabPFN's *code* is under the Prior Labs License (Apache 2.0 plus an attribution
 #: clause). Its *weights* are licensed per model version, and the two regimes differ:
 #:
-#: ===========  ==========================================  ==================
-#: version      weights licence                             commercial use
-#: ===========  ==========================================  ==================
-#: ``v2``       Prior Labs License v1.1 (Apache 2.0 + attr) permitted
-#: ``v2.5``     TABPFN-2.5 Non-Commercial License           **no**
-#: ``v2.6``     TABPFN-2.6 Non-Commercial License           **no**
-#: ``v3``       TABPFN-3 Non-Commercial License             **no**
-#: ===========  ==========================================  ==================
+#: ========  ===========================================  ==============
+#: version   weights licence                              commercial use
+#: ========  ===========================================  ==============
+#: ``v2``    Prior Labs License v1.1 (Apache 2.0 + attr)  permitted
+#: ``v2.5``  TABPFN-2.5 Non-Commercial License            **no**
+#: ``v2.6``  TABPFN-2.6 Non-Commercial License            **no**
+#: ``v3``    TABPFN-3 Non-Commercial License              **no**
+#: ========  ===========================================  ==============
 #:
 #: The three newest are non-commercial *and non-production*, and reaching them requires
 #: accepting that licence against your account -- which upstream does interactively, so
@@ -125,6 +131,10 @@ _VERSION_SOURCES = {
 
 #: Versions whose weights are non-commercial and non-production.
 _RESTRICTED_VERSIONS = frozenset({"v2.5", "v2.6", "v3"})
+
+#: The config blocks that can select a checkpoint: the plain fit and the tuned search.
+#: Which one a run uses depends on ``grid_search``, so a pre-flight check reads both.
+_TABPFN_ARG_BLOCKS = ("tabpfn_args", "gridsearch_tabpfn_args")
 
 #: The licence each restricted version is published under, for the warning text.
 _VERSION_LICENCES = {
@@ -298,6 +308,55 @@ def _warn_if_licence_restricted(version):
         UserWarning,
         stacklevel=3,
     )
+
+
+def tabpfn_versions_requiring_token(args):
+    """The restricted TabPFN versions a QProfiler config selects, if any.
+
+    Whether a run needs a token is a property of the *version*, not of the model list:
+    the pinned ``v2`` downloads anonymously under the Prior Labs License, while every
+    member of :data:`_RESTRICTED_VERSIONS` needs that licence accepted against a Prior
+    Labs account first. A caller that warns without asking this question tells the great
+    majority of runs that TabPFN "will fail" moments before it succeeds -- which is worse
+    than saying nothing, because it teaches people to skim past the pre-flight log at
+    exactly the point where it starts carrying a real failure. It did precisely that on
+    all twelve jobs of the first pilot submission, whose configs pin ``v2``.
+
+    Both blocks in :data:`_TABPFN_ARG_BLOCKS` are inspected rather than just the one the
+    run will reach, because that depends on ``grid_search`` and the two errors are not
+    symmetric: a spurious warning costs a moment's confusion, while a missing one costs a
+    job that dies at its first TabPFN fit, hours in.
+
+    A tuned block may offer several candidate versions, so a value is accepted either as
+    one name or as a list of them, and an unrecognised name counts as requiring a token --
+    it cannot be shown to be token-free, and :func:`normalise_model_version` will reject
+    it at fit time regardless.
+
+    Args:
+        args (Mapping): The resolved QProfiler config.
+
+    Returns:
+        list[str]: Sorted, de-duplicated version names needing a token; empty when none
+            does, which is the case for a config that leaves ``model_version`` alone.
+    """
+    found = set()
+    for block in _TABPFN_ARG_BLOCKS:
+        values = args.get(block) if hasattr(args, "get") else None
+        if not values:
+            continue
+        # to_plain because these come off OmegaConf, where a list of candidates is a
+        # ListConfig that is not a `list`; see qbiocode.learning._grid.to_plain.
+        requested = to_plain(values).get("model_version", TABPFN_DEFAULT_VERSION)
+        candidates = requested if isinstance(requested, list) else [requested]
+        for candidate in candidates:
+            try:
+                version = normalise_model_version(candidate)
+            except ValueError:
+                found.add(str(candidate))
+            else:
+                if version in _RESTRICTED_VERSIONS:
+                    found.add(version)
+    return sorted(found)
 
 
 def resolve_model_path(model_path="auto", model_version=TABPFN_DEFAULT_VERSION):
@@ -560,6 +619,8 @@ def compute_tabpfn_opt(
     *,
     tuner="optuna",
     n_trials=50,
+    validation=None,
+    default_params=None,
 ):
     """
     This function also generates a model using `TabPFN <https://github.com/PriorLabs/TabPFN>`__.
@@ -572,8 +633,9 @@ def compute_tabpfn_opt(
     on the test dataset, including accuracy, AUC, F1 score, and the time taken to train and validate the model across the search.
     This function is designed to be used in a supervised learning context, where the goal is to classify data points.
 
-    Scored by k-fold ``cross_val_score`` through :func:`qbiocode.learning._tuning.run_study`,
-    exactly like every other classical model, so a tuned TabPFN score is comparable to a tuned
+    Scored by k-fold cross-validation on the run's ``tuning_metric`` through
+    :func:`qbiocode.learning._tuning.search_hyperparameters`, exactly like every other
+    classical model, so a tuned TabPFN score is comparable to a tuned
     random forest one on the same split. Be aware of what that costs here: a trial is
     ``cv`` transformer forward passes over the training rows, not ``cv`` cheap tree fits, and
     what is being searched are inference settings rather than model capacity. The shipped
@@ -621,6 +683,13 @@ def compute_tabpfn_opt(
             combinations than that, so a small block does not re-evaluate the same
             models.
 
+        validation (ValidationSplit or None): ``split_mode: manifest``: every trial is
+            one fit on ``validation.X_fit`` scored on ``validation.X_val``, and the
+            unsearched keys of ``default_params`` are fixed for the trials and the refit
+            (see :func:`qbiocode.learning.compute_fold.fold_fixed`). None (the default)
+            is the cross-validated search, unchanged.
+        default_params (dict or None): The arm's default config, enqueued as trial 0.
+
     Returns:
         modeleval (dict): A dictionary containing the evaluation metrics of the model, including accuracy, AUC, F1 score, and the time taken for training and validation.
 
@@ -661,30 +730,30 @@ def compute_tabpfn_opt(
         "random_state": random_state,
     }
 
+    if validation is not None:
+        fixed = fold_fixed("tabpfn", candidates, default_params,
+                           estimator_param_names(classifier_cls), fixed)
     # Optuna by default; the exhaustive grid stays reachable so a number published
-    # against it can still be reproduced. Both engines are handed the same
-    # `candidates`, so switching `tuner` never changes *which* hyperparameters are
-    # searched -- only how the search spends its fits.
+    # against it can still be reproduced. The engine branch is the shared one every
+    # other classical model uses, so both engines get the same `candidates` and the same
+    # `tuning_metric` scorer -- switching `tuner` never changes *which* hyperparameters
+    # are searched or what they are selected on, only how the search spends its fits.
     try:
-        if tuner == "grid":
-            search = GridSearchCV(
-                classifier_cls(**fixed),
-                param_grid=build_param_grid("tabpfn", candidates),
-                cv=cv,
-            )
-            search.fit(X_train, y_train)
-            best_params = search.best_params_
-        else:
-            best_params = run_study(
-                classifier_cls,
-                build_search_space("tabpfn", candidates),
-                X_train,
-                y_train,
-                cv=cv,
-                n_trials=n_trials,
-                seed=random_state,
-                fixed=fixed,
-            )
+        best_params = search_hyperparameters(
+            "tabpfn",
+            classifier_cls,
+            candidates,
+            X_train,
+            y_train,
+            cv=cv,
+            tuner=tuner,
+            n_trials=n_trials,
+            seed=random_state,
+            fixed=fixed,
+            validation=validation,
+            default_params=default_params,
+            scoring=tuning_scorer(args),
+        )
         best_tabpfn = classifier_cls(**best_params, **fixed)
         best_tabpfn.fit(X_train, y_train)
     except Exception as exc:  # noqa: BLE001 -- narrowed immediately by the translator

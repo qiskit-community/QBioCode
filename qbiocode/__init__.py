@@ -26,7 +26,8 @@ Main Modules
 - learning: Classical and quantum machine learning algorithms
 - embeddings: Feature embedding and encoding methods
 - evaluation: Model, dataset and graph-complexity evaluation tools
-- data_generation: Synthetic dataset generators
+- data_generation: Synthetic dataset generators, classical and
+  quantum-simulated (exact statevector, binary by construction)
 - visualization: Result visualization and correlation analysis
 - utils: Helper functions and utilities
 - apps: Command-line applications (QProfiler, QSage, QuVINE)
@@ -55,11 +56,16 @@ preload_openmp_libraries()
 from .data_generation import (
     generate_circles_datasets,
     generate_classification_datasets,
+    generate_engineered_kernel_datasets,
+    generate_ground_state_datasets,
+    generate_hamiltonian_learning_datasets,
     generate_moons_datasets,
+    generate_quantum_label_datasets,
     generate_s_curve_datasets,
     generate_spheres_datasets,
     generate_spirals_datasets,
     generate_swiss_roll_datasets,
+    generate_time_evolution_datasets,
 )
 from .data_generation.generator import generate_data
 
@@ -69,6 +75,8 @@ from .embeddings.embed import (
     QUVINE_METHODS,
     SKLEARN_METHODS,
     get_embeddings,
+    resolve_embeddings,
+    DEFAULT_EMBEDDING_MIN_FEATURES,
     is_transductive,
     pqk,
 )
@@ -92,8 +100,10 @@ from .learning.compute_nb import compute_nb, compute_nb_opt
 # every classical learner exports both twins. Guarded by
 # tests/test_model_contract_matrix.py.
 from .learning.compute_pqk import compute_pqk, compute_pqk_opt
+from .learning.compute_qelm import compute_qelm, compute_qelm_opt
 from .learning.compute_qnn import compute_qnn, compute_qnn_opt
 from .learning.compute_qpl import compute_qpl, compute_qpl_opt
+from .learning.compute_qhdc import compute_qhdc, compute_qhdc_opt
 from .learning.compute_qsvc import compute_qsvc, compute_qsvc_opt
 from .learning.compute_rf import compute_rf, compute_rf_opt
 from .learning.compute_svc import compute_svc, compute_svc_opt
@@ -117,7 +127,8 @@ from .learning.compute_tabpfn import compute_tabpfn, compute_tabpfn_opt
 # ====== Import helper functions ======
 from .utils.dataset_checkpoint import checkpoint_restart
 from .utils.helper_fn import feature_encoding, scale_train_test, scaler_fn
-from .utils.qc_winner_finder import qml_winner
+from .utils.qc_winner_finder import fair_winner, qml_winner
+from .utils.fair_selection import corpus_inference, select_winners
 from .utils.tutorial_data import tutorial_data_dirs, tutorial_data_path
 from .version import __version__
 
@@ -165,8 +176,14 @@ __all__ = [
     "compute_pqk_opt",
     "compute_qpl",
     "compute_qpl_opt",
+    "compute_qelm",
+    "compute_qelm_opt",
+    "compute_qhdc",
+    "compute_qhdc_opt",
     # Embeddings
     "get_embeddings",
+    "resolve_embeddings",
+    "DEFAULT_EMBEDDING_MIN_FEATURES",
     "is_transductive",
     "SKLEARN_METHODS",
     "QUVINE_HEADLINE_METHODS",
@@ -177,6 +194,9 @@ __all__ = [
     "scale_train_test",
     "feature_encoding",
     "qml_winner",
+    "fair_winner",
+    "select_winners",
+    "corpus_inference",
     "checkpoint_restart",
     "tutorial_data_path",
     "tutorial_data_dirs",
@@ -198,6 +218,11 @@ __all__ = [
     "generate_spheres_datasets",
     "generate_spirals_datasets",
     "generate_swiss_roll_datasets",
+    "generate_ground_state_datasets",
+    "generate_time_evolution_datasets",
+    "generate_hamiltonian_learning_datasets",
+    "generate_quantum_label_datasets",
+    "generate_engineered_kernel_datasets",
     # Apps submodule
     "apps",
 ]

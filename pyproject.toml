@@ -86,6 +86,24 @@ quvine = [
     "ripser",
     "torch-geometric",
 ]
+# Tensor-network projection backends (qbiocode.utils.mps_backend, .projection). An extra
+# rather than a base dependency: `import qbiocode` never needs it, and the projected-kernel
+# paths fall back to the dense StatevectorEstimator when it is absent. Worth installing when
+# a feature map is wider than ~24 qubits, where the dense statevector runs out of memory --
+# see tutorial/MPS_vs_Statevector_Scaling.ipynb for which backend wins where. cotengra is
+# quimb's own contraction-path dependency and is not imported by qbiocode directly, but it
+# is named here because `import quimb` fails without it.
+mps = [
+    "quimb>=1.11",
+    "cotengra>=0.7",
+]
+# Parquet input datasets (qbiocode.utils.dataset_io). An extra rather than a base
+# dependency because a `.csv` dataset needs nothing beyond pandas, and `import qbiocode`
+# never imports pyarrow; `read_table` raises an ImportError naming this extra if a
+# `.parquet` dataset is read without it.
+parquet = [
+    "pyarrow>=14.0",
+]
 # TabPFN classical learner (qbiocode.learning.compute_tabpfn). An extra rather than a base
 # dependency because of its weight -- it brings torch's ecosystem plus mlx, lightgbm,
 # huggingface-hub and safetensors, and `import qbiocode` must not pull torch in. No API
@@ -96,6 +114,11 @@ quvine = [
 # naming it when the model is selected. See requirements/requirements-tabpfn.txt.
 tabpfn = [
     "tabpfn",
+]
+# qHDC quantum hyperdimensional classifier. This is optional because the hdlib
+# dependency is only imported when the qHDC model is selected.
+qhdc = [
+    "hdlib==2.1.0",
 ]
 # `pandoc` is intentionally not listed: it is a system binary, not a Python
 # package. Install it with brew/apt -- see requirements/requirements-docs.txt.
@@ -123,6 +146,7 @@ docs = [
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    "tomli>=2.0; python_version < '3.11'",
     # tests/integration/test_notebook_execution.py executes every tracked
     # notebook through these two. Undeclared, they were reached by
     # ``pytest.importorskip`` and 21 notebook tests skipped silently in any
@@ -142,10 +166,11 @@ dev = [
 ]
 # Union of every extra above. Keep in sync when adding to any tier.
 all = [
-    "qbiocode[apps,quvine,tabpfn,docs,dev]",
+    "qbiocode[apps,quvine,tabpfn,qhdc,mps,parquet,docs,dev]",
 ]
 
 [project.scripts]
+qdata-gen = "qbiocode.data_generation.quantum_cli:main"
 qprofiler = "qbiocode.apps.qprofiler.cli:main"
 qprofiler-batch = "qbiocode.apps.qprofiler.qprofiler_batchmode:main"
 qsage = "qbiocode.apps.sage.sage:main"

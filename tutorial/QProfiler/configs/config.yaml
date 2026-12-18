@@ -11,8 +11,12 @@ folder_path: 'data/ld_data'
 file_dataset: 'ALL'
 # or use a list as below, to only select a few datasets
 # file_dataset: ['file1', 'file2', 'file3', etc]
+#
+# Datasets may be .csv or .parquet (named with the extension); 'ALL' discovers both and
+# the two are interchangeable. The notebook writes .csv, which needs nothing extra;
+# Parquet needs  pip install "qbiocode[parquet]".
 
-# Set to True if your CSV files have row names in the first column
+# Set to True if your dataset files have row names in the first column
 # If True, the first column will be used as index and excluded from features
 # If False (default), all columns except the last are treated as features
 index_col: False
@@ -21,6 +25,31 @@ index_col: False
 # backend: 'ibm_cleveland'
 # backend: 'ibm_least'
 backend: 'simulator'
+
+# How the projected-kernel models (pqk, qpl) evaluate their Pauli expectation values on a
+# local simulator. Leave this commented out for the historical behaviour: the
+# StatevectorEstimator primitive, which re-simulates the circuit once PER OBSERVABLE (there
+# are 3 x n_features of them, so ~59x more work than necessary at 20 features).
+#
+# It matters most because ONE FEATURE IS ONE QUBIT. A dense statevector holds 2**n
+# amplitudes, so it runs out of memory near 30 features and is impractical past ~20 on a few
+# hundred samples -- which is why `n_components: 3` below exists. A matrix-product-state
+# backend is linear in feature count for bounded-entanglement feature maps, so you can feed
+# the model hundreds of real features instead of three principal components.
+#
+# Every backend returns the SAME projections (equal to ~1e-14), so this only changes cost.
+#   'auto'          -- fastest measured backend for this feature map (recommended)
+#   'statevector'   -- dense, exact; no extra dependency
+#   'aer_mps'       -- Aer MPS; fastest for reps <= 6
+#   'quimb_mps'     -- quimb MPS; better for deep maps, and reports truncation
+#   'quimb_permmps' -- MPS with lazy qubit permutation; helps entanglement: 'full' only
+#   'quimb_exact'   -- exact tensor-network contraction; best for 'full' past ~24 features
+# Everything except 'statevector' needs:  pip install 'qbiocode[mps]'
+# projection_backend: 'auto'
+
+# Data rows are independent, so the projection parallelises across processes. -1 uses every
+# core. There is a one-time worker startup cost, so this pays from a few hundred rows up.
+# projection_n_jobs: 1
 
 # IBM runtime credentials - they should be in your home directory by default, but if they are elsewhere, please change path below.
 # 'name' should be the account name alias you used when saving your runtime credentials.  This is relevant if you have multiple accounts stored in your json.
@@ -47,6 +76,14 @@ n_jobs: 1
 # this always needs to be a list! even if you only want to use one embedding method, it still needs to be in a list.
 # embeddings: ['none']
 embeddings: ['none', 'pca']
+
+# Embeddings are applied only to a dataset with MORE than `embedding_min_features`
+# features -- 18 by default, because below that width a reduction mostly costs
+# information (these models encode one qubit per feature, so 18 is a circuit they handle
+# directly). This tutorial's data is deliberately narrower than that AND the comparison
+# it draws is between 'none' and 'pca', so it opts out of the threshold entirely. This is
+# the documented way to embed a narrow dataset on purpose.
+embedding_min_features: 0
 
 # number of dimensions (features) to embed (reduce) your data down to
 n_components: 3

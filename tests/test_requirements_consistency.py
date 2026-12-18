@@ -61,6 +61,9 @@ def read_requirements(name):
     [
         ("quvine", "requirements-quvine.txt"),
         ("tabpfn", "requirements-tabpfn.txt"),
+        ("qhdc", "requirements-qhdc.txt"),
+        ("mps", "requirements-mps.txt"),
+        ("parquet", "requirements-parquet.txt"),
         ("docs", "requirements-docs.txt"),
     ],
 )
@@ -89,8 +92,8 @@ def test_all_extra_is_a_union_not_a_copy():
     and omitted nothing it should have, but nothing kept it honest.
     """
     extras = read_pyproject()["project"]["optional-dependencies"]
-    assert extras["all"] == ["qbiocode[apps,quvine,tabpfn,docs,dev]"]
-    for name in ("apps", "quvine", "tabpfn", "dev", "docs"):
+    assert extras["all"] == ["qbiocode[apps,quvine,tabpfn,qhdc,mps,parquet,docs,dev]"]
+    for name in ("apps", "quvine", "tabpfn", "qhdc", "mps", "parquet", "dev", "docs"):
         assert name in extras
 
 
@@ -140,7 +143,7 @@ def test_root_requirements_txt_delegates_to_the_tiered_files():
 
 def test_setup_py_declares_no_metadata():
     """pyproject.toml is the single source of metadata; setup.py is a shim."""
-    text = (REPO_ROOT / "setup.py").read_text()
+    text = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
     assert "setup()" in text
     for field in ("install_requires", "extras_require", "entry_points", "packages="):
         assert field not in text, f"setup.py re-declares {field}, which pyproject.toml owns"

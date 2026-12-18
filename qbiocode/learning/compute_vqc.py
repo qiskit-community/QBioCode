@@ -16,7 +16,9 @@ from qbiocode.learning._tuning import (
     build_search_space,
     record_tuned_params,
     run_function_study,
+    seed_from,
 )
+from qbiocode.learning.compute_fold import fold_fixed, function_param_names
 
 
 def compute_vqc(
@@ -64,6 +66,7 @@ def compute_vqc(
     """
     beg_time = time.time()
     # choose a method for mapping your features onto the circuit
+    qutils.require_one_qubit_per_feature(encoding, "compute_vqc")
     feature_map, _ = qutils.get_feature_map(
         feature_map=encoding, feat_dimension=X_train.shape[1], reps=reps, entanglement=entanglement
     )
@@ -157,14 +160,17 @@ def compute_vqc_opt(
     *,
     n_trials=10,
     validation_split=0.25,
+    validation=None,
+    default_params=None,
+    reseed=None,
 ):
     """Tune VQC's hyperparameters with Optuna, then run it at the best ones found.
 
     The quantum counterpart of the classical ``compute_*_opt`` functions, and driven by
     the same ``gridsearch_vqc_args`` config block -- a list is a choice, a
     ``{low, high}`` mapping is a range. It differs in how a candidate is scored: a
-    quantum fit builds an n-by-n fidelity kernel by circuit simulation, so scoring by
-    k-fold cross-validation would multiply an already expensive search by k. Each trial
+    quantum fit simulates the variational circuit at every optimizer step, so scoring
+    by k-fold cross-validation would multiply an already expensive search by k. Each trial
     is scored once, on a stratified holdout carved out of ``X_train``; the caller's test
     set is never touched by the search.
 
@@ -195,6 +201,15 @@ def compute_vqc_opt(
             automatically when the configured values describe fewer combinations.
         validation_split (float): Fraction of the training data held out to score
             candidates on, default 0.25.
+        validation (ValidationSplit or None): ``split_mode: manifest``. Every trial is
+            then one fit on ``validation.X_fit`` scored on ``validation.X_val``
+            (``validation_split`` is ignored), trials write no kernel dumps, and the
+            unsearched keys of ``default_params`` are fixed for the trials and the refit
+            (see :func:`qbiocode.learning.compute_fold.fold_fixed`). None (the default)
+            is the inner-holdout search, unchanged.
+        default_params (dict or None): The arm's default config, enqueued as trial 0.
+        reseed (callable or None): Resets the global RNGs; called by the tuner before
+            every trial and before the refit.
 
     Returns:
         modeleval (dict): The evaluation of the model at the best hyperparameters found,
@@ -213,6 +228,10 @@ def compute_vqc_opt(
         "ansatz_type": ansatz_type,
     }
 
+    fixed = {}
+    if validation is not None:
+        fixed = fold_fixed("vqc", candidates, default_params,
+                           function_param_names(compute_vqc))
     best_params = run_function_study(
         compute_vqc,
         build_search_space("vqc", candidates),
@@ -221,8 +240,13 @@ def compute_vqc_opt(
         args,
         model="vqc",
         n_trials=n_trials,
-        seed=args.get("seed") if isinstance(args, dict) else None,
+        seed=seed_from(args),
         validation_split=validation_split,
+        data_key=data_key,
+        fixed=fixed,
+        validation=validation,
+        default_params=default_params,
+        reseed=reseed,
     )
 
     frame = compute_vqc(
@@ -235,5 +259,6 @@ def compute_vqc_opt(
         data_key=data_key,
         verbose=verbose,
         **best_params,
+        **fixed,
     )
     return record_tuned_params(frame, best_params, beg_time)

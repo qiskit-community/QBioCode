@@ -19,7 +19,9 @@ qbiocode.learning package
        qbiocode.learning.compute_mlp
        qbiocode.learning.compute_nb
        qbiocode.learning.compute_pqk
+       qbiocode.learning.compute_qelm
        qbiocode.learning.compute_qensemble
+       qbiocode.learning.compute_qhdc
        qbiocode.learning.compute_qnn
        qbiocode.learning.compute_qpl
        qbiocode.learning.compute_qsvc
@@ -61,14 +63,30 @@ qbiocode.learning package
          - This function generates a model using a Gaussian Naive Bayes (NB) Classifier method as implemented in `scikit-learn <https://scikit-learn.org/stable/modules/generated/sklearn.naive_bayes.GaussianNB.html>`__.
        * - :func:`compute_pqk <qbiocode.learning.compute_pqk.compute_pqk>`
          - This function generates quantum circuits, computes projections of the data onto these circuits, and evaluates the performance of classical machine learning models on the projected data.
+       * - :func:`compute_pqk_opt <qbiocode.learning.compute_pqk.compute_pqk_opt>`
+         - Tune PQK's hyperparameters with Optuna, then run it at the best ones found.
+       * - :func:`compute_qelm <qbiocode.learning.compute_qelm.compute_qelm>`
+         - Fit a quantum extreme learning machine and evaluate it on the test split.
+       * - :func:`compute_qelm_opt <qbiocode.learning.compute_qelm.compute_qelm_opt>`
+         - Tune QELM's hyperparameters with Optuna, then run it at the best ones found.
        * - :func:`compute_qensemble <qbiocode.learning.compute_qensemble.compute_qensemble>`
          - Compute quantum ensemble classifier predictions.
+       * - :func:`compute_qhdc <qbiocode.learning.compute_qhdc.compute_qhdc>`
+         - Train hdlib's quantum hyperdimensional classifier on the supplied split.
+       * - :func:`compute_qhdc_opt <qbiocode.learning.compute_qhdc.compute_qhdc_opt>`
+         - Tune qHDC on an inner training split, refit, and evaluate on the outer test set.
        * - :func:`compute_qnn <qbiocode.learning.compute_qnn.compute_qnn>`
          - This function computes a Quantum Neural Network (QNN) model on the provided training data and evaluates it on the test data.
+       * - :func:`compute_qnn_opt <qbiocode.learning.compute_qnn.compute_qnn_opt>`
+         - Tune QNN's hyperparameters with Optuna, then run it at the best ones found.
        * - :func:`compute_qpl <qbiocode.learning.compute_qpl.compute_qpl>`
          - This function generates quantum circuits, computes projections of the data onto these circuits, and evaluates the performance of classical machine learning models on the projected data.
+       * - :func:`compute_qpl_opt <qbiocode.learning.compute_qpl.compute_qpl_opt>`
+         - Tune QPL's hyperparameters with Optuna, then run it at the best ones found.
        * - :func:`compute_qsvc <qbiocode.learning.compute_qsvc.compute_qsvc>`
          - This function computes a quantum support vector classifier (QSVC) using the Qiskit Machine Learning library.
+       * - :func:`compute_qsvc_opt <qbiocode.learning.compute_qsvc.compute_qsvc_opt>`
+         - Tune QSVC's hyperparameters with Optuna, then run it at the best ones found.
        * - :func:`compute_rf <qbiocode.learning.compute_rf.compute_rf>`
          - This function generates a model using a Random Forest (RF) Classifier method as implemented in `scikit-learn <https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.RandomForestClassifier.html>`__.
        * - :func:`compute_rf_opt <qbiocode.learning.compute_rf.compute_rf_opt>`
@@ -77,16 +95,16 @@ qbiocode.learning package
          - This function generates a model using a Support Vector Classifier (SVC) method as implemented in `scikit-learn <https://scikit-learn.org/stable/modules/generated/sklearn.svm.SVC.html>`__.
        * - :func:`compute_svc_opt <qbiocode.learning.compute_svc.compute_svc_opt>`
          - This function generates a model using a Support Vector Classifier (SVC) method as implemented in `scikit-learn <https://scikit-learn.org/stable/modules/generated/sklearn.svm.SVC.html>`__.
-       * - :func:`compute_vqc <qbiocode.learning.compute_vqc.compute_vqc>`
-         - This function computes a Variational Quantum Classifier (VQC) using the Qiskit Machine Learning library.
        * - :func:`compute_tabpfn <qbiocode.learning.compute_tabpfn.compute_tabpfn>`
          - This function generates a model using `TabPFN <https://github.com/PriorLabs/TabPFN>`__, a transformer pretrained on synthetic tabular tasks that classifies by in-context learning rather than by fitting parameters to your data.
        * - :func:`compute_tabpfn_opt <qbiocode.learning.compute_tabpfn.compute_tabpfn_opt>`
          - This function also generates a model using `TabPFN <https://github.com/PriorLabs/TabPFN>`__.
+       * - :func:`compute_vqc <qbiocode.learning.compute_vqc.compute_vqc>`
+         - This function computes a Variational Quantum Classifier (VQC) using the Qiskit Machine Learning library.
+       * - :func:`compute_vqc_opt <qbiocode.learning.compute_vqc.compute_vqc_opt>`
+         - Tune VQC's hyperparameters with Optuna, then run it at the best ones found.
        * - :func:`compute_xgb <qbiocode.learning.compute_xgb.compute_xgb>`
          - This function generates a model using an Extreme Gradient Boositing (xgb) Classifier method as implemented in xgboost.
        * - :func:`compute_xgb_opt <qbiocode.learning.compute_xgb.compute_xgb_opt>`
          - This function generates a model using an Extreme Gradient Boositing (xgb) Classifier method as implemented in xgboost.
     
-
-
